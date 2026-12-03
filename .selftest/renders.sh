@@ -520,7 +520,7 @@ expect "拒绝无点号的裸主机名" '1' "$([[ $RC -ne 0 ]] && echo 1 || echo
 echo "=========== R32 hy2 证书指纹字段（CERT_HASH 预置） ==========="
 # 背景：certificate_public_key_sha256 在 sing-box >= 1.13 是「字符串数组」，
 # 曾被渲染成裸字符串 —— 客户端 unmarshal 失败拒绝整份配置，而服务端 sing-box check
-# 只校验服务端 config.json、自检只验 JSON 语法，六层测试全部探不到。
+# 只校验服务端 config.json、自检只验 JSON 语法，常规层测试全部探不到。
 # 这里用环境变量预置 CERT_HASH 端到端实例化该字段，锁死数组形态。
 CERT_HASH="AbCdEf123456=" run --print-outbounds --ips 1.2.3.4
 expect "预置指纹渲染退出码 0" '0' "$RC"

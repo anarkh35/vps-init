@@ -33,7 +33,7 @@ fi #
 # vps-init.sh  —  Debian 12/13 新 VPS 开荒一键配置
 #
 # 覆盖：系统基线 / SSH 加固 / iptables 防火墙 / fail2ban /
-#       BBR+TCP 调优 / sing-box / Reality 回落站 / 配置生成 / 交付汇总
+#       TCP 调优（仅安装 tcpfit，调优手动执行） / sing-box / Reality 回落站 / 配置生成 / 交付汇总
 #
 # 用法：
 #   bash vps-init.sh                      # 交互式菜单
@@ -51,7 +51,7 @@ fi #
 #   §3  网络下载          fetch_file / fetch_stdout（超时 + 退避重试 + 本地缓存）
 #   §4  分享链接编码      urlenc
 #   §5  交互助手          ask / ask_yn
-#   §6  参数解析          usage / need_val / mark_cli / while-case
+#   §6  参数解析          usage / need_val / mark_cli / parse_cli_args
 #   §7  取值合法性        is_port/need_port/is_duration/is_hostname/is_uuid/… + validate_settings
 #   §8  状态存取          STATE_KEYS / save_state / load_state
 #   §9  环境校验          preflight
@@ -640,6 +640,7 @@ usage() {
   --acme-email MAIL     acme.sh 注册邮箱（默认 admin@<domain>）
   --reality-sni HOST    公共站点握手 SNI（默认 www.microsoft.com；本地回落时自动用 --domain）
   --reality-dest HOST   公共站点握手目标（默认 www.microsoft.com；本地回落时自动用 127.0.0.1）
+                        只填主机名/IP，不要带端口（端口用 --reality-dest-port）
   --reality-dest-port N 公共站点握手端口（默认 443；本地回落时自动用 --fallback-port）
   --cert-cn HOST        Hysteria2 自签证书 CN / 客户端 server_name（默认 bing.com）
   --web-page PATH       自定义伪装站 index.html（默认使用内置的「青山·一屏山色」页面）
@@ -649,7 +650,8 @@ usage() {
   --hop-range A:B       Hysteria2 端口跳跃范围（默认 30000:50000）
   --no-hop              关闭端口跳跃，客户端只连单个 hy2 端口
   --ips LIST            手动指定 IP 列表（逗号分隔），留空则自动探测本机公网地址
-                        v4/v6 分族独立判定：某族网卡上无私网地址时走出口探测补齐
+                        v4/v6 分族独立判定：某族网卡上只有私网地址（NAT 机型）时，
+                        该族走出口探测补齐公网地址
                         写 auto 表示忽略状态文件里保存的旧列表、强制重新探测
   --bind-all            强制 hy2 也用单一 :: 监听（默认仅当同族多地址时才按 IP 拆分入站）
   --nat / --no-nat      强制开启 / 关闭 NAT 适配（默认自动检测 v4 网卡是否只有私网地址）
@@ -698,7 +700,8 @@ usage() {
   --acme-ca NAME        证书颁发机构，默认 letsencrypt；可选 letsencrypt_test / zerossl /
                         buypass / buypass_test / google / googletest / sslcom，
                         或直接给 CA 的 http(s) 地址（原样传给 acme.sh --server）
-  --modules LIST        只执行指定模块，如 1,2,3
+  --modules LIST        只执行指定模块，如 1,2,3（有效值 1-9，逗号分隔；不支持 1-9 范围写法）
+                        非法模块号会被忽略并告警；全部非法则直接报错退出，不静默空跑
   --keep-config         重跑二选一之「沿用旧配置」：完整保留 config.json 与全部密码/密钥/证书，
                         不覆盖、不改动、不重启 sing-box；已下发的客户端继续可用
                         （Caddyfile / 伪装站等其它模块仍按所选模块正常维护）
@@ -712,12 +715,14 @@ usage() {
   --print-config        仅渲染服务端 sing-box 配置到 stdout
   --print-outbounds     仅渲染客户端 outbounds 到 stdout（可配 --ips，或 IP=1.2.3.4 环境变量）
   --status              查看当前机器配置状态（不修改任何东西）
-  --doctor              一键体检（只读）：服务 / 配置校验 / 监听端口 / 防火墙关键规则 /
-                        证书与指纹 / 客户端域名解析 / NAT 端口清单；有异常时退出码 1
+  --doctor              一键体检（只读）：状态与凭据 / 服务 / 配置校验 / 监听端口 /
+                        防火墙关键规则 / 证书与指纹 / 客户端域名解析 / NAT 端口清单；
+                        有异常时退出码 1
   --json                与 --status / --doctor 搭配：输出机器可读 JSON（便于面板/脚本解析）
-  --rotate-secrets      快速换钥匙：只轮换 UUID / short_id / hy2 密码 / obfs 密码并
-                        重写配置与客户端交付、重启 sing-box（Reality 密钥与证书不变）；
-                        现有客户端全部作废，需重新导入
+  --rotate-secrets      快速换钥匙：只跑模块 6/8/9——轮换 UUID / short_id / hy2 密码 /
+                        obfs 密码并重写配置与客户端交付、重启 sing-box
+                        （Reality 密钥与证书不变）；现有客户端全部作废，需重新导入。
+                        同时给 --modules 会被覆盖并告警；与 --keep-config 互斥（报错）
   --uninstall           干净下线代理：停用并移除 sing-box、删除配置与证书及 /root 交付文件、
                         拆除本脚本部署的 Caddy 回落站、清除代理端口的防火墙规则与跳跃 DNAT
                         （保留 SSH 放行 / fail2ban / tcpfit）；
@@ -752,8 +757,33 @@ need_posint() { # 带宽等正整数：同样拒绝前导零（050 会被当成�
 # 不做白名单的话，一个引号（--domain 'a"b.com'）就能拼出非法 JSON，
 # --print-* 离线渲染下没有任何 check 兜底，用户会拿到一份坏配置。
 is_hostname() { [[ $1 =~ ^[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?$ ]]; }
-# 握手目标可以是域名或裸 IPv4/IPv6（不加方括号），因此额外放行冒号
-is_host()     { [[ $1 =~ ^[A-Za-z0-9:.]([A-Za-z0-9:._-]*[A-Za-z0-9:.])?$ ]]; }
+# 严格 IPv6 校验：放在参数解析（1433 行顶层执行）之前 —— 解析期的 need_host 会用到它，
+# 原先定义在 §11 网络探测区（4300+ 行）属于加载顺序错误（直接执行必 "command not found"）
+is_ipv6_addr() {
+    local s="$1" grp cnt=0
+    [[ $s == *:* && $s =~ ^[0-9A-Fa-f:]+$ ]] || return 1
+    [[ ${s#*::} != *::* ]] || return 1                  # 至多一个 "::"
+    [[ $s == :* && $s != ::* ]] && return 1
+    [[ $s == *: && $s != *:: ]] && return 1
+    local -a g
+    IFS=':' read -r -a g <<< "$s"
+    for grp in "${g[@]}"; do
+        [[ -z $grp ]] && continue
+        [[ $grp =~ ^[0-9A-Fa-f]{1,4}$ ]] || return 1
+        cnt=$((cnt+1))
+    done
+    if [[ $s == *::* ]]; then (( cnt <= 7 )); else (( cnt == 8 )); fi
+}
+# 握手目标可以是域名或裸 IPv4/IPv6（不加方括号），因此额外放行冒号；
+# 但「主机:端口」必须拒绝：端口有独立的 --reality-dest-port，把 a.com:443 塞进
+# handshake.server 会让 sing-box 把整串当域名解析，握手必然失败（且报错难懂）。
+is_host() {
+    if [[ $1 == *:* ]]; then
+        is_ipv6_addr "$1"
+        return
+    fi
+    [[ $1 =~ ^[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?$ ]]
+}
 is_uuid()     { [[ $1 =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]]; }
 is_rate()     { [[ $1 =~ ^[1-9][0-9]*$ || $1 =~ ^[1-9][0-9]*[a-z]+$ ]]; }   # Mbps 数字（1000）或 tc 写法（1000mbit），后者兼容旧版
 need_hostname() { [[ -z ${2:-} ]] || is_hostname "$2" || die "$1 非法：只能是域名/主机名（收到: $2）"; }
@@ -1372,7 +1402,10 @@ parse_cli_args() {
             --doctor) DOCTOR=1; shift;;
             --json) STATUS_JSON=1; DOCTOR_JSON=1; shift;;
             --rotate-secrets)
-                ROTATE_SECRETS=1; MODULES_ARG="6,8,9"
+                ROTATE_SECRETS=1
+                # 不在这里覆盖 MODULES_ARG：--modules 可能出现在本参数之后，
+                # 提前覆盖会让「--modules 1 --rotate-secrets」的告警失效（比较时永远相等）。
+                # 统一由解析后的收尾块做覆盖 + 告警。
                 # 环境变量 RERUN_MODE=keep 会与新配置模式静默冲突：轮换必须重写 config.json，
                 # keep 语义在此不成立 —— 必须留痕，不能无声覆盖用户显式给出的 keep。
                 [[ ${RERUN_MODE:-} == keep ]] && warn "环境变量 RERUN_MODE=keep 与 --rotate-secrets 冲突：轮换必须重写配置，已按「生成新配置」处理"
@@ -1388,25 +1421,33 @@ parse_cli_args() {
     # --rotate-secrets 的语义是「必须走到模块 6 才有凭据可换」。如果同一命令行里
     # --modules 把它盖掉（例如 --rotate-secrets --modules 1），就会出现
     # 「提示正在轮换、实际一个凭据都没动，还报告成功」的假成功，这里统一拉回。
+    # --rotate-secrets 的语义是「必须走到模块 6 才有凭据可换」。如果同一命令行里
+    # --modules 把它盖掉（例如 --rotate-secrets --modules 1），就会出现
+    # 「提示正在轮换、实际一个凭据都没动，还报告成功」的假成功，这里统一拉回。
     if [[ ${ROTATE_SECRETS:-0} -eq 1 ]]; then
-        # 轮换的本质是「生成新凭据 + 重写配置」，与「沿用旧配置」互斥。
-        # 用户显式给了 --keep-config 时，把 RERUN_MODE 悄悄改成 new 违背其明确意图 —— 报错而非覆盖。
-        if [[ ${RERUN_MODE_CLI:-} == keep ]]; then
-            die "--rotate-secrets 与 --keep-config 冲突：轮换必须重写 config.json 与客户端交付，请去掉 --keep-config（或改用 --new-config）"
+        if [[ ${UNINSTALL:-0} -eq 1 ]]; then
+            # 卸载优先：卸载流程不碰凭据，绝不能因 keep 冲突 die 掉一次合法卸载
+            warn "--rotate-secrets 与 --uninstall 同时给出：本次执行卸载，不会轮换任何凭据"
+        else
+            # 轮换的本质是「生成新凭据 + 重写配置」，与「沿用旧配置」互斥。
+            # 用户显式给了 --keep-config 时，把 RERUN_MODE 悄悄改成 new 违背其明确意图 —— 报错而非覆盖。
+            if [[ ${RERUN_MODE_CLI:-} == keep ]]; then
+                die "--rotate-secrets 与 --keep-config 冲突：轮换必须重写 config.json 与客户端交付，请去掉 --keep-config（或改用 --new-config）"
+            fi
+            if [[ -n ${MODULES_ARG:-} && ${MODULES_ARG// /} != "6,8,9" ]]; then
+                warn "--rotate-secrets 只跑模块 6/8/9，本次 --modules ${MODULES_ARG} 已被覆盖（轮换必须包含凭据生成与渲染）"
+            fi
+            MODULES_ARG="6,8,9"
+            RERUN_MODE=new
         fi
-        if [[ -n ${MODULES_ARG:-} && ${MODULES_ARG// /} != "6,8,9" ]]; then
-            warn "--rotate-secrets 只跑模块 6/8/9，本次 --modules ${MODULES_ARG} 已被覆盖（轮换必须包含凭据生成与渲染）"
-        fi
-        MODULES_ARG="6,8,9"
-        RERUN_MODE=new
     fi
 
     # --purge-state 只是 --uninstall 的修饰符：单独出现时什么都不会发生。
     # 提示在解析后立即给出：若后面 preflight 因缺依赖 / 非 root 直接 die，
     # 这里的提示是用户能看到的唯一线索（否则会误以为 state.env 已经被删了）。
-    if [[ ${PURGE_STATE:-0} -eq 1 && ${UNINSTALL:-0} -ne 1 ]]; then
-        warn "--purge-state 只与 --uninstall 搭配生效；本次没有 --uninstall，该参数被忽略（state.env 未删除）"
-    fi
+if [[ ${PURGE_STATE:-0} -eq 1 && ${UNINSTALL:-0} -ne 1 ]]; then
+    warn "--purge-state 只与 --uninstall 搭配生效；本次没有 --uninstall，该参数被忽略（state.env 未删除）"
+fi
 }
 
 if [[ -z ${BASH_SOURCE[0]:-} || ${BASH_SOURCE[0]} == "$0" ]]; then
@@ -1516,6 +1557,34 @@ save_state() {
     chmod 600 "$STATE_FILE"
 }
 
+save_state_key() { # <KEY>：只更新状态文件里的一行（不存在则追加）
+# 模块内单点持久化（如模块 1 的 TZ_NAME）不能用全量 save_state：那会把当前进程里
+# 所有 STATE_KEYS（含尚未还原的 CLI 参数、空着的 DOMAIN）一次性写进 state.env，
+# 覆盖掉用户上次的部署记录。这里只动一行，其余原样保留。
+    local _k="$1" _v _line
+    [[ -n $_k ]] || return 0
+    _v="$(state_escape "${!_k}")"
+    mkdir -p "$STATE_DIR"
+    local _tmp="${STATE_FILE}.tmp"
+    if ! ( umask 077
+        if [[ -f $STATE_FILE ]]; then
+            while IFS= read -r _line || [[ -n $_line ]]; do
+                if [[ $_line == "$_k="* ]]; then
+                    printf '%s="%s"\n' "$_k" "$_v"
+                else
+                    printf '%s\n' "$_line"
+                fi
+            done < "$STATE_FILE" > "$_tmp"
+        else
+            printf '%s="%s"\n' "$_k" "$_v" > "$_tmp"
+        fi
+    ) || ! mv -f "$_tmp" "$STATE_FILE"; then
+        rm -f "$_tmp"
+        die "写入 ${STATE_FILE} 失败（磁盘满 / 权限不足）；${_k} 未持久化"
+    fi
+    chmod 600 "$STATE_FILE"
+}
+
 # 只回填「命令行没有显式指定」的变量：优先级 = 命令行 > 状态文件 > 内置默认值
 load_state() {
     [[ -f $STATE_FILE ]] || return 0
@@ -1552,6 +1621,13 @@ has_existing_deployment() { # 是否已有「不可无表态覆盖的部署痕�
     # （UUID 被清空、旧版本状态文件缺键），也不能在用户没明确选择时覆盖它。
     # 「状态文件 + 有效凭据、但 config.json 还没生成」属于首次部署中途，同样算痕迹。
     if [[ -s $SB_CONF ]]; then return 0; fi
+    # 例外：state.env 记录 MANAGE_ONLY=1（--uninstall 保留状态 / --manage-only）且没有
+    # config.json —— 这是「已卸载」，不是「部署中途」：没有旧配置可沿用。若仍算痕迹，
+    # keep 会整段跳过模块 6，模块 8 再 die「请先执行模块 6」，指向一条永远走不通的路。
+    # 注意 save_state 写的是 MANAGE_ONLY="1"（带引号），裸 1 的旧格式也一并兼容。
+    if [[ -f $STATE_FILE ]] && grep -qE '^MANAGE_ONLY="?1"?\r?$' "$STATE_FILE" 2>/dev/null; then
+        return 1
+    fi
     [[ -f $STATE_FILE && -n ${UUID:-} ]]
 }
 should_force_regen() { # 是否「重跑 + 生成新配置」→ 连 --uuid 这类固定值也清空
@@ -1611,7 +1687,8 @@ restore_server_params_for_keep() {
     # 但模块 3 防火墙 / 模块 9 分享链接会拿新端口下发 —— 新端口对外放行、旧端口才在监听，
     # 节点静默不可达（Reality 的 fallback-port 甚至会直接打断回落握手）。
     for k in DOMAIN VLESS_PORT HY2_PORT FALLBACK_PORT REALITY_SNI REALITY_DEST REALITY_DEST_PORT \
-             TCP_KEEP_ALIVE TCP_KEEP_ALIVE_INTERVAL HOP_INTERVAL HOP_INTERVAL_MAX HOP_RANGE; do
+             TCP_KEEP_ALIVE TCP_KEEP_ALIVE_INTERVAL HOP_INTERVAL HOP_INTERVAL_MAX HOP_RANGE \
+             BIND_ALL; do
         [[ -n ${CLI_SET[$k]:-} ]] || continue
         v=""; _found=0
         while IFS= read -r line; do
@@ -1699,6 +1776,7 @@ warn_rerun_params_ignored() { # keep 下 CLI 新参数不会写进配置，必�
              SB_UP_MBPS SB_DOWN_MBPS CERT_CN \
              DOMAIN REALITY_SNI REALITY_DEST REALITY_DEST_PORT \
              TCP_KEEP_ALIVE TCP_KEEP_ALIVE_INTERVAL HOP_INTERVAL HOP_INTERVAL_MAX \
+             BIND_ALL \
              CLIENT_DOMAIN CLIENT_DOMAIN_V4 CLIENT_DOMAIN_V6 CLIENT_DOMAIN_FORCE_IP; do
         [[ -n ${CLI_SET[$k]:-} ]] && _ign+=" ${k}"
     done
@@ -1715,7 +1793,7 @@ warn_rerun_params_ignored() { # keep 下 CLI 新参数不会写进配置，必�
         warn "若要让新参数生效，请改用「生成新配置」（--new-config）"
     fi
     if [[ -n $_nat_live ]]; then
-        warn "注意：NAT 参数（${_nat_live# }）在「沿用旧配置」下仍会实时生效（模块 3 防火墙按新映射下发）并写入状态文件；要让部署按旧参数原样保留，请不要在 keep 时携带 NAT 参数，或改用 --new-config"
+        warn "注意：NAT 参数（${_nat_live# }）不受「沿用旧配置」恢复链约束：若本次包含模块 3，防火墙会立即按新映射下发并写入状态文件；要让部署按旧参数原样保留，请不要在 keep 时携带 NAT 参数，或改用 --new-config"
     fi
     [[ -n $_ign || -n $_nat_live ]] || return 0
 }
@@ -2056,6 +2134,10 @@ EOF
     systemctl restart systemd-journald 2>/dev/null \
         || warn "journald 重启失败（容器环境常见），日志限制可能未生效"
     ok "系统基线完成"
+    # 时区是模块 1 的唯一持久化产物：只跑 --modules 1 时若不落盘，下次重跑会退回
+    # 默认 Etc/UTC 再问一遍。只更新 TZ_NAME 一行，绝不整份重写 state.env
+    # （全量写会把当前进程里尚未还原的 CLI 参数/空 DOMAIN 覆盖进部署记录）。
+    save_state_key TZ_NAME
 }
 
 # ============================================================
@@ -2102,7 +2184,7 @@ m_ssh() {
     PUBKEY="${PUBKEY//$'\r'/}"
     if [[ -z $PUBKEY && -s /root/.ssh/authorized_keys ]]; then
         warn "检测到已存在 /root/.ssh/authorized_keys："
-        grep -v '^\s*$' /root/.ssh/authorized_keys | sed 's/^/      /' >&2
+        grep -v '^\s*$' /root/.ssh/authorized_keys | sed 's/^/      /' >&2 || true
     fi
     if [[ -z $PUBKEY ]]; then
         if [[ -n $ASSUME_YES ]]; then
@@ -2229,10 +2311,12 @@ EOF
     # socket 激活与 service 两种场景分别重启。restart 是「先停后启」：
     # sshd -t 只验语法不验绑定，新端口被占用时旧 sshd 已停、新的起不来 ——
     # 这是最危险的锁死路径，必须回滚配置并按原端口拉起，不能只报错。
+    # 重启失败不能让 errexit 直接退出：否则下面的 is-active 检查与回滚分支
+    # 永远走不到 —— 故意吞掉重启的非零退出，统一交给 is-active 处置。
     if systemctl is-enabled --quiet ssh.socket 2>/dev/null; then
-        systemctl restart ssh.socket
+        systemctl restart ssh.socket || true
     else
-        systemctl restart ssh 2>/dev/null || systemctl restart sshd
+        systemctl restart ssh 2>/dev/null || systemctl restart sshd || true
     fi
     sleep 1
     if ! { systemctl is-active --quiet ssh || systemctl is-active --quiet sshd \
@@ -2266,13 +2350,6 @@ EOF
 # 3. 防火墙
 # ============================================================
 # 说明：添加失败只告警不中断（容器/精简内核常缺模块），DROP 前会单独校验关键规则
-ipt_add() { # ipt_add <iptables-cmd> <args...>  幂等追加
-    local cmd="$1"; shift
-    "$cmd" -C "$@" 2>/dev/null && return 0
-    if "$cmd" -A "$@" 2>/dev/null; then return 0; fi
-    warn "规则添加失败（已跳过）: $cmd $*"
-    return 0
-}
 ipt_head() { # ipt_head <iptables-cmd> <链> <args...>  幂等插到链首
     local cmd="$1" chain="$2"; shift 2
     "$cmd" -C "$chain" "$@" 2>/dev/null && return 0
@@ -2342,7 +2419,7 @@ m_firewall() {
             if [[ $fw == "ip6tables" && ${NAT_V6_OPEN:-0} -eq 0 ]]; then hop_fw=0; fi
         fi
         # 历史跳跃规则清扫：换范围 / --no-hop / 族由全开放转受限后，旧的整段放行
-        # 与 DNAT 不会自动消失（ipt_add 的 -C 按完整参数匹配，换参数只会追加新规则），
+        # 与 DNAT 不会自动消失（ipt_head 的 -C 按完整参数匹配，换参数只会追加新规则），
         # 残留规则会继续把 UDP 段转发到已无人监听的端口 —— 必须在追加新规则前删掉。
         local _hop_keep=0 _hop_line _hop_r _hop_d _hop_cleaned=""
         [[ -n ${HOP_RANGE:-} && $hop_fw -eq 1 && $proxy_ok -eq 1 ]] && _hop_keep=1
@@ -2384,7 +2461,7 @@ m_firewall() {
             ipt_add_nat "$fw" PREROUTING -p udp --dport "$HOP_RANGE" -j DNAT --to-destination ":${HY2_PORT}" \
                 || warn "${fw} 的 nat 表不可用，端口跳跃在该协议族下无效（常见：IPv6 NAT 被裁剪）"
         fi
-        # 与 ipt_add 的降级策略保持一致：容器/裁剪内核缺能力时只告警不中断（OUTPUT 链不影响入站防护）
+        # 与 ipt_head 的降级策略保持一致：容器/裁剪内核缺能力时只告警不中断（OUTPUT 链不影响入站防护）
         "$fw" -P OUTPUT ACCEPT 2>/dev/null || warn "${fw} 设置 OUTPUT ACCEPT 失败（容器/裁剪内核常见）"
     done
 
@@ -2646,8 +2723,14 @@ EOF
             warn "Reality 密钥对与自签证书保持不变；服务端配置与客户端交付由模块 8/9 重写"
         else
             warn "节点凭据已轮换：UUID / Reality 密钥 / short_id / 各密码均为新值，旧客户端配置与分享链接全部作废"
-            if [[ ${MOD_ON[7]:-0} -eq 0 || ${MOD_ON[8]:-0} -eq 0 ]]; then
-                warn "本次未包含模块 8/9：服务端 config.json 与交付文件仍是旧凭据，请再执行 --modules 8,9 重新生成"
+            # 分情况如实说明：缺模块 8 时 config.json 一定是旧凭据（模块 9 单独跑会把
+            # 交付文件刷成新凭据，二者直接不一致）；缺模块 9 时配置是新的、交付文件是旧的。
+            if [[ ${MOD_ON[7]:-0} -eq 0 ]]; then
+                warn "本次未包含模块 8：服务端 config.json 仍是旧凭据，与 state.env 已分叉"
+                warn "请再执行 --modules 8,9 并选「生成新配置」重建配置与交付（不会再次轮换凭据）"
+            elif [[ ${MOD_ON[8]:-0} -eq 0 ]]; then
+                warn "本次未包含模块 9：config.json 已是新凭据，交付文件仍是旧凭据"
+                warn "请再执行 --modules 9 --new-config 刷新交付文件（只重渲染，不会轮换凭据）"
             fi
         fi
         ok "UUID / short_id / hy2 密码 已重新生成"
@@ -2837,6 +2920,8 @@ m_reality() {
             if ! "$ACME" --issue --dns dns_cf -d "$DOMAIN" --keylength ec-256 --server "$ACME_CA" >/dev/null; then
                 warn "签发步骤返回非 0（若此前已签发可忽略），继续尝试安装证书"
             fi
+            # 签发用完即清：Token 是凭据，不该残留在本进程环境里传给后续子进程
+            unset CF_Token
             mkdir -p "${SB_DIR}/cert"
             if ! "$ACME" --install-cert -d "$DOMAIN" --ecc \
                 --key-file       "${SB_DIR}/cert/private.key" \
@@ -2917,8 +3002,12 @@ EOF
         caddy fmt --overwrite /etc/caddy/Caddyfile.new
         caddy validate --config /etc/caddy/Caddyfile.new >/dev/null
         mv -f /etc/caddy/Caddyfile.new /etc/caddy/Caddyfile
-        systemctl enable --now caddy >/dev/null
-        systemctl restart caddy
+        # 重启失败不能交给 errexit 裸退出：下面的回落自检与诚实文案（_fb_ok）
+        # 才是权威判定，失败时它会把「已就绪」改成「自检未通过」。
+        # 但 enable 失败不能静默吞：那意味着重启后不会自启，必须留痕。
+        systemctl enable --now caddy >/dev/null 2>&1 \
+            || warn "caddy 开机自启设置失败：重启后回落站可能不会自动拉起"
+        systemctl restart caddy || true
         sleep 1
         # 自检失败仍继续（Caddy 可能只是启动慢或需放行端口），但最终就绪文案要跟着改口，
         # 不能自检没过还报「已就绪」，用户据此去连才发现回落站根本没起。
@@ -4113,8 +4202,8 @@ json_vless_out() { # <ip> <tag>
 # 客户端 outbounds：每个 IP 一组（vless + hy2），tag 形如 "<城市> v4-vl" / "<城市> v6.1-hy2"
 # 顺序：先全部 vless，再全部 hy2（vless 是主力协议，排在前面更好找）
 render_client_outbounds() {
-    # 位置参数分支已删除：全部 4 处调用都无参，而一旦有人传参会悄悄覆盖全局 NODE_IPS，
-    # 破坏依赖全量列表的调用方（如 m_summary 的分族循环）—— 与其留陷阱不如删掉。
+    # 位置参数分支已删除：全部 3 处调用（m_summary / 自检 / outbounds 打印）都无参，而一旦
+    # 有人传参会悄悄覆盖全局 NODE_IPS，破坏依赖全量列表的调用方 —— 与其留陷阱不如删掉。
     if [[ ${#NODE_IPS[@]} -eq 0 ]]; then NODE_IPS=("<服务器IP>"); fi
     build_node_tags
     local prefix="${NODE_PREFIX}"
@@ -4161,6 +4250,11 @@ m_genconfig() {
         else
             warn "沿用旧配置：${SB_CONF} 无法校验或校验未通过；本次仍未改动任何文件，需要重建请选「生成新配置」"
         fi
+        # 「不重启」不等于「不告知服务挂了」：配置在而服务停着时，
+        # 只报「保持原样」会让用户以为一切正常，必须如实提示并给出手动拉起方式。
+        if command -v systemctl >/dev/null 2>&1 && ! systemctl is-active --quiet sing-box 2>/dev/null; then
+            warn "沿用旧配置：sing-box 当前未运行（本次按承诺未重启它）；可执行 systemctl start sing-box 手动拉起"
+        fi
         return 0
     fi
     validate_settings
@@ -4188,10 +4282,10 @@ m_genconfig() {
     fi
 
     if [[ -z $PRINT_CONFIG && -f $SB_CONF ]]; then
-        # 备份轮转：只保留最近 5 份 —— 历史配置内含监听端口/证书路径等敏感信息，
-        # 无上限累积既占空间又扩大泄露面
-        rotate_old_baks '/root/.vps-init.config.json.*.bak'
+        # 备份轮转：只保留最近 5 份（含本次新备份）—— 历史配置内含监听端口/证书路径等
+        # 敏感信息，无上限累积既占空间又扩大泄露面。先备份再轮转，否则实际会留 6 份。
         cp -a "$SB_CONF" "/root/.vps-init.config.json.$(date +%Y%m%d-%H%M%S).bak" 2>/dev/null || true
+        rotate_old_baks '/root/.vps-init.config.json.*.bak'
     fi
     # 先写临时文件、sing-box check 通过后再替换：渲染中途失败不会把正在运行的
     # config.json 截断成半截 JSON —— 重跑时这会让 sing-box 直接起不来。
@@ -4219,15 +4313,19 @@ m_genconfig() {
     mv -f "$cfg_new" "$SB_CONF"
     ok "配置校验通过：${SB_CONF}"
 
-    systemctl enable --now sing-box >/dev/null
-    systemctl restart sing-box
+    # enable / restart 失败同样不能让 errexit 直接退出：下面的 is-active 检查
+    # 才是权威判定，它负责给出「配置已更新但服务未运行」的修复指引。
+    # enable 失败单独留痕（重启后不自启与「本次没起来」是两件事）。
+    systemctl enable --now sing-box >/dev/null 2>&1 \
+        || warn "sing-box 开机自启设置失败：重启后代理可能不会自动拉起"
+    systemctl restart sing-box || true
     sleep 2
     if ! { systemctl is-active --quiet sing-box; }; then
         # 这里 config.json 已是新凭据（mv 已完成），只是服务没起来：
         # 与渲染/校验失败不同，此时 keep 重跑反而能按新配置校验并启动。
         err "sing-box 未启动，日志：journalctl -u sing-box -e"
-        warn "config.json 已更新为新凭据但服务未运行：修复后重跑选「沿用旧配置」即可按新配置校验并启动"
-        warn "交付文件（vps-init.info / client-outbounds.json）仍是旧凭据（模块 9 未执行）；若放弃新配置回滚 config.json，旧交付文件恰好有效，若保留新配置请重跑 --modules 9 刷新"
+        warn "config.json 已更新为新凭据但服务未运行：先试 systemctl start sing-box；仍失败按日志排查"
+        warn "交付文件（vps-init.info / client-outbounds.json）仍是旧凭据（模块 9 未执行）；若放弃新配置回滚 config.json，旧交付文件恰好有效，若保留新配置请重跑 --modules 9 --new-config 刷新（只重渲染，不轮换凭据）"
         return 1
     fi
     ok "sing-box 运行中"
@@ -4274,22 +4372,6 @@ is_ipv4_addr() {
     done
     return 0
 }
-is_ipv6_addr() {
-    local s="$1" grp cnt=0
-    [[ $s == *:* && $s =~ ^[0-9A-Fa-f:]+$ ]] || return 1
-    [[ ${s#*::} != *::* ]] || return 1                  # 至多一个 "::"
-    [[ $s == :* && $s != ::* ]] && return 1
-    [[ $s == *: && $s != *:: ]] && return 1
-    local -a g
-    IFS=':' read -r -a g <<< "$s"
-    for grp in "${g[@]}"; do
-        [[ -z $grp ]] && continue
-        [[ $grp =~ ^[0-9A-Fa-f]{1,4}$ ]] || return 1
-        cnt=$((cnt+1))
-    done
-    if [[ $s == *::* ]]; then (( cnt <= 7 )); else (( cnt == 8 )); fi
-}
-
 get_public_ip_family() { # <4|6>
     local fam="$1" ip="" body
     # 国内服务优先（目标用户多在国内 VPS），再退到国际服务
@@ -4536,6 +4618,11 @@ m_summary() {
         # 跨进程分叉警示：上次轮换半失败（state 已是新凭据、config.json 未更新）
         # 后用户重跑 keep，必须在这里看到提醒，而不是等模块 7/8 失败才发现
         warn_state_config_divergence
+        # 交付文件可能被手工删掉：keep 承诺「不重写」，但不能假装它们还在
+        if [[ ! -s /root/vps-init.info || ! -s /root/vps-init.client-outbounds.json ]]; then
+            warn "沿用旧配置：交付文件缺失（vps-init.info / client-outbounds.json 至少一个不存在）"
+            warn "本次按承诺不重写；需要重新生成可执行 --modules 8,9 --new-config（只重渲染，不轮换凭据）"
+        fi
         ok "沿用旧配置：vps-init.info / client-outbounds.json 保持原样，未重写；state.env 未改动"
         return 0
     fi
@@ -4618,8 +4705,10 @@ show_manage_status() { # 「只做管理」模式下的只读状态视图：不�
     hr; printf '  当前配置状态（只读）—— 只做管理、不跑代理\n'; hr
     if [[ -f $STATE_FILE ]]; then
         info "状态文件：$STATE_FILE"
+        # 管道尾加 || true：state.env 若恰好没有这些键，grep 非零会在
+        # pipefail + errexit 下直接打死 --status 只读视图
         grep -E '^(MANAGE_ONLY|SSH_PORT|TZ_NAME|NAT_MODE|NAT_V4_OPEN|NAT_V6_OPEN)=' \
-            "$STATE_FILE" 2>/dev/null | sed 's/^/    /'
+            "$STATE_FILE" 2>/dev/null | sed 's/^/    /' || true
     else
         warn "未找到 $STATE_FILE，本机可能尚未执行过本脚本"
     fi
@@ -4650,7 +4739,7 @@ show_status() {
     hr; printf '  当前配置状态（只读，不修改任何东西）\n'; hr
     if [[ -f $STATE_FILE ]]; then
         info "状态文件：$STATE_FILE"
-        grep -E '^(SSH_PORT|DOMAIN|CLIENT_DOMAIN|CLIENT_DOMAIN_V4|CLIENT_DOMAIN_V6|CLIENT_DOMAIN_FORCE_IP|TZ_NAME|HY2_PORT|VLESS_PORT|SHAPER_RATE|REALITY_SNI|NAT_MODE|NAT_V4_OPEN|NAT_V6_OPEN|NAT_PORTS|NAT_V6_PORTS)=' "$STATE_FILE" 2>/dev/null | sed 's/^/    /'
+        grep -E '^(SSH_PORT|DOMAIN|CLIENT_DOMAIN|CLIENT_DOMAIN_V4|CLIENT_DOMAIN_V6|CLIENT_DOMAIN_FORCE_IP|TZ_NAME|HY2_PORT|VLESS_PORT|SHAPER_RATE|REALITY_SNI|NAT_MODE|NAT_V4_OPEN|NAT_V6_OPEN|NAT_PORTS|NAT_V6_PORTS)=' "$STATE_FILE" 2>/dev/null | sed 's/^/    /' || true
     else
         warn "未找到 $STATE_FILE，本机可能尚未执行过本脚本"
     fi
@@ -4859,12 +4948,16 @@ cmd_doctor() {
         # 若状态文件记录与磁盘证书不一致，说明证书换过而状态没跟着更新。
         if [[ -s ${SB_DIR}/cert.crt && -n $CERT_SHA256 ]]; then
             local _fp
+            # openssl 任一环节失败都不能让 errexit 退出 doctor；指纹取不到时
+            # 明确 warn 而不是落进 else 分支谎报「一致」
             _fp="$(openssl x509 -in "${SB_DIR}/cert.crt" -outform DER 2>/dev/null \
-                  | openssl dgst -sha256 2>/dev/null | sed 's/^.*= //' | tr -d ' \r\n')"
-            if [[ ${#_fp} -eq 64 && $_fp != "$CERT_SHA256" ]]; then
+                  | openssl dgst -sha256 2>/dev/null | sed 's/^.*= //' | tr -d ' \r\n' || true)"
+            if [[ $_fp == "$CERT_SHA256" ]]; then
+                dchk ok "链接 pinSHA256 与证书指纹一致"
+            elif [[ ${#_fp} -eq 64 ]]; then
                 dchk fail "链接 pinSHA256 与当前证书指纹不一致" "重跑模块 6 重新写入状态（或 --print-outbounds 重新生成交付文件）"
             else
-                dchk ok "链接 pinSHA256 与证书指纹一致"
+                dchk warn "无法计算当前证书指纹（openssl 失败或证书异常），跳过 pinSHA256 比对"
             fi
         fi
         if [[ -n $DOMAIN && -s ${SB_DIR}/cert/fullchain.cer ]]; then
@@ -5173,7 +5266,8 @@ cmd_uninstall() {
         printf '    3. 拆除回落站：停用 caddy、删除本脚本写入的 Caddyfile 与伪装站页面\n'
         printf '       （回落站是代理组件：其证书就在 %s 里，删证书后 Caddy 必然起不来）\n' "$SB_DIR"
         printf '    4. 删除 /root/vps-init.info / vps-init.client-outbounds.json（含凭据明文）\n'
-        printf '    5. 清除防火墙代理端口放行（vless / hy2 / fallback / 80 / 跳跃段）与跳跃 DNAT\n'
+        printf '    5. 清除防火墙代理端口放行（vless / hy2 / fallback / 跳跃段）与跳跃 DNAT；\n'
+        printf '       80 放行仅当回落站确为本脚本部署时才清除（用户自建站点不动）\n'
         printf '    6. 状态文件：写入「只做管理」或按 --purge-state 删除\n'
         printf '    保留：SSH 加固与放行规则、fail2ban、tcpfit、系统基线（caddy 程序本体也保留）。\n'
         printf '    state.env 保留供日后重部署（加 --purge-state 一并删除）。\n'
@@ -5184,6 +5278,11 @@ cmd_uninstall() {
             die "非交互环境执行 --uninstall 必须显式加 --yes 确认"
         fi
     fi
+
+    # 先记下回落站归属：第 3 步会删 Caddyfile，第 5 步就无从判断 80 放行规则
+    # 是不是本脚本加的（用户自建 nginx / 其它站点也用 80，误删会打断其服务）
+    local _caddy_ours=0
+    caddyfile_is_ours && _caddy_ours=1
 
     info "==> [卸载 1/6] 停用并移除 sing-box"
     if command -v systemctl >/dev/null 2>&1; then
@@ -5257,7 +5356,11 @@ cmd_uninstall() {
         ipt_un "$_fw" INPUT -p tcp --dport "$VLESS_PORT" -j ACCEPT
         ipt_un "$_fw" INPUT -p tcp --dport "$FALLBACK_PORT" -j ACCEPT
         ipt_un "$_fw" INPUT -p udp --dport "$HY2_PORT" -j ACCEPT
-        ipt_un "$_fw" INPUT -p tcp --dport 80 -j ACCEPT
+        # 80 放行只有本脚本部署过回落站时才删：非本脚本的站点可能同样依赖 80，
+        # 规则本身无法区分归属，只能按「回落站是否 ours」决定
+        if (( _caddy_ours )); then
+            ipt_un "$_fw" INPUT -p tcp --dport 80 -j ACCEPT
+        fi
         if [[ -n ${HOP_RANGE:-} ]]; then
             ipt_un "$_fw" INPUT -p udp --dport "$HOP_RANGE" -j ACCEPT
             ipt_un "$_fw" -t nat PREROUTING -p udp --dport "$HOP_RANGE" -j DNAT --to-destination ":${HY2_PORT}"
@@ -6394,18 +6497,24 @@ main() {
 
     if [[ -n $MODULES_ARG ]]; then
         MOD_ON=(0 0 0 0 0 0 0 0 0)
-        local i
+        local i _sel_ok=0
         IFS=',' read -r -a _sel <<< "$MODULES_ARG"
         for i in "${_sel[@]}"; do
             i="${i// /}"
             [[ -z $i ]] && continue
             if [[ $i =~ ^[1-9]$ ]]; then
                 MOD_ON[$((i-1))]=1
+                _sel_ok=$((_sel_ok+1))
             else
                 # 原先是静默丢弃：--modules 10 或 --modules 1-3 会当成"没选"，白跑一趟
-                warn "忽略无效模块号「$i」：有效值为 1-${#MOD_NAMES[@]}，多个用逗号分隔（如 3,8,9）"
+                warn "忽略无效模块号「$i」：有效值为 1-${#MOD_NAMES[@]}，多个用逗号分隔（如 3,8,9；不支持 1-9 这类范围写法）"
             fi
         done
+        # 全部无效时必须硬失败：`--modules 1-9` 这类输入若只 warn 再「未选择任何模块，退出 0」，
+        # 自动化会当成部署成功，实际一条命令都没执行
+        if (( _sel_ok == 0 )); then
+            die "--modules 没有解析出任何有效模块号（收到: ${MODULES_ARG}）；有效值为 1-${#MOD_NAMES[@]}，多个用逗号分隔，如 3,8,9"
+        fi
     elif [[ -z $ASSUME_YES && ${MANAGE_ONLY:-0} -eq 0 ]]; then
         menu_select
     fi

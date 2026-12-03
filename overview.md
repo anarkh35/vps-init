@@ -110,8 +110,9 @@ tcpfit status / tcpfit rollback                # 查看状态 / 一键回滚
 打印的是**可直接复制执行**的具体数字：早期用 `<Mbps>` 占位符，shell 会把它当成
 重定向，复制即报语法错误。给了 `--tcp-bw` / `--shaper-rate` 就用你的值，
 `1000mbit` 这类旧写法会归一化成 `1000`。安装时会校验下载内容是可执行 shell 脚本、
-`VERSION` 可识别、`bash -n` 通过，并按版本 tag 回拉固定版本；校验失败不会覆盖
-已装版本，也不会误报「已安装」。
+`VERSION` 可识别、`bash -n` 通过，并按版本 tag 回拉固定版本。内容形态校验失败不会覆盖
+已装版本，也不会误报「已安装」；但固定版本回拉失败时会告警并改装 `main` 分支版本
+（此时会更新已装版本）。
 
 **SSH 端口按 v4 / v6 分族（NAT 机必看）**
 
@@ -147,8 +148,10 @@ bash vps-init.sh --nat --nat-v6-open \
 （`www.microsoft.com:443`），此时**不安装 Caddy、不签证书、不部署伪装站**。
 
 - 要启用本地回落站 + 伪装站，需同时提供 `--domain` 与 `--cf-token`；缺一即回退。
-- `--domain` 有 4 个来源：`--domain` 参数 > 环境变量 `DOMAIN` > 状态文件 `state.env` > 交互询问
-  （`--yes` 下不会询问，必须显式传参）。模块 7 会统一校验域名合法性。
+- `--domain` 有 4 个来源，优先级从高到低：`--domain` 参数 > 状态文件 `state.env`（重跑沿用）
+  > 环境变量 `DOMAIN` > 交互询问（`--yes` 下不会询问，必须显式传参）。
+  即重跑时不传 `--domain` 会沿用 state.env 里存的旧值，环境变量只在无状态文件时生效。
+  模块 7 会统一校验域名合法性。
 - **`CF_TOKEN` 不写状态文件**（避免 API Token 落盘）。重跑 `--modules 7` 时若 `${SB_DIR}/cert/`
   已有 CN/SAN 匹配该域名的证书，会**直接复用、不再要 Token**；否则需重新提供 `--cf-token`。
 - 本地回落模式下 `REALITY_SNI` / `REALITY_DEST` / `REALITY_DEST_PORT` 由脚本按
@@ -415,10 +418,10 @@ v4 / v6 节点、更不会把 selector 的 `default` 指向它。按推荐度排
 ```text
   1) 沿用旧配置  —— 完整保留现有 config.json、UUID、Reality 密钥、各密码、
                      Hysteria2 自签证书与交付文件：不覆盖、不改动、不重启 sing-box；
-                     已下发的客户端继续可用；Caddyfile 等仍按所选模块维护
+                     已下发的客户端配置与分享链接继续可用；Caddyfile 等仍按所选模块维护
   2) 生成新配置  —— 每次都重新生成一整套新的 UUID / Reality 密钥 / short_id /
                      各密码 / 自签证书与 pinSHA256，并更新 config.json 与交付文件；
-                     不复用固定值或上次生成结果；旧客户端全部作废
+                     不复用固定值或上次生成结果；旧客户端配置与分享链接全部作废
 ```
 
 | 输入方式 | 沿用旧配置 | 生成新配置 |
@@ -495,7 +498,9 @@ curl -fsSL https://raw.githubusercontent.com/anarkh35/vps-init/master/vps-init.s
 
 注意：
 
-- **纯管道 `curl … | bash` 没有 TTY**：交互式向导、重跑二选一会自动跳过，参数必须写全；
+- **纯管道 `curl … | bash` 与脚本源共用同一个 stdin**：交互式向导、重跑二选一会把
+  脚本文本当答案读走，不可用；参数必须写全 + `--yes`，或先把脚本落盘再执行
+  （落盘执行时才支持管道喂答案，如 `printf '3\n1\n' | bash vps-init.sh`）。
   NAT 机务必带 `--nat --nat-ports … --nat-map …`（或直接 `--manage-only`），否则分族端口配置缺失。
 - **来源完整性校验**：`master` 分支会随迭代更新，静态指纹会过期；要锁定版本请用
   **提交哈希固定的 raw 地址**（内容不可变，指纹校验才有意义）：
@@ -600,7 +605,8 @@ bash vps-init.sh --print-outbounds    # 客户端 outbounds
 - **分享链接**：`/root/vps-init.info` 里每个 IP 一条 vless:// 与 hysteria2://，可直接导入
 - **查看全部结果**：`bash vps-init.sh --status`
 - **一键体检（只读，不改任何东西）**：`bash vps-init.sh --doctor`
-  检查 sing-box / caddy / fail2ban 服务状态、`sing-box check` 配置校验、监听端口
+  检查状态与凭据（config.json / state.env / 交付文件在位与凭据齐全）、sing-box / caddy /
+  fail2ban 服务状态、`sing-box check` 配置校验、监听端口
   （vless TCP / hy2 UDP / Caddy 回落）、防火墙关键规则（INPUT DROP、SSH 放行、跳跃 DNAT）、
   证书与指纹（自签证书在位与有效期、公钥哈希、链接 pinSHA256 与磁盘证书比对）、
   客户端域名是否解析到本机地址、NAT 内外端口清单。全绿 = 每项都通过；
@@ -696,8 +702,9 @@ bash vps-init.sh --print-outbounds    # 客户端 outbounds
 - **两种指纹别混用**：JSON 里的 `certificate_public_key_sha256` 是**公钥哈希（base64）**；
   分享链接里的 `pinSHA256` 是**整张证书的 sha256 指纹（hex）**——Hysteria2 官方口径就是
   `openssl x509 -noout -fingerprint -sha256`。两者数值不同，交付摘要里会分开列出。
-- **`hop_interval_max` 需要客户端 sing-box ≥ 1.14**：默认会写入该字段（跳跃间隔随机化）；
-  如果客户端内核是 1.13，会因未知字段拒绝整份 outbounds —— 此时去掉该字段或改用 1.14+ 客户端。
+- **`hop_interval_max` 需要客户端 sing-box ≥ 1.14**：启用端口跳跃时默认写入该字段（跳跃间隔随机化）；
+  如果客户端内核是 1.13，会因未知字段拒绝整份 outbounds —— 此时去掉该字段或改用 1.14+ 客户端
+  （`--no-hop` 关闭跳跃则不会写入该字段，1.13 客户端可正常使用）。
 - **v6 的 `server` 不带方括号**：填 `2001:db8::1`，不是 `[2001:db8::1]`。
 
 > 示例里的 IP 与上文命令一致，可直接用
@@ -736,6 +743,6 @@ bash vps-init.sh --print-outbounds    # 客户端 outbounds
 
 ```bash
 bash vps-init.sh --self-test    # 内置自检：只读、不联网、不写系统路径
-bash .selftest/all.sh           # 完整六层：内置 → 冒烟 → 定向 → 单元 → 渲染 → CRLF
+bash .selftest/all.sh           # 完整七层：内置 → 冒烟 → 定向 → 单元 → 渲染 → CRLF → 边界模糊
 bash .selftest/crlf.sh          # 单独跑 CRLF 回归（自愈块结构 + 机制端到端）
 ```

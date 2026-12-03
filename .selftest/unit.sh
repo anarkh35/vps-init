@@ -146,7 +146,7 @@ sed 's/^/      /' "$SELF/sshd_config"
 chk "二次执行不叠加注释" '1' "$(cmp -s "$SELF/sshd_config" "$SELF/sshd_config.1" && echo 1 || echo 0)"
 
 echo
-echo "=========== T8 ipt_add / ipt_head 幂等（桩 iptables） ==========="
+echo "=========== T8 ipt_head 幂等（桩 iptables） ==========="
 # 桩目录可能在上次清理后不存在；单独跑 unit.sh（不经 all.sh 的冒烟层）也要能自建
 mkdir -p "$SELF/bin"
 cat > "$SELF/bin/fakeipt" <<'EOF'
@@ -165,8 +165,8 @@ echo "RULE $key" >> "$log"
 EOF
 chmod +x "$SELF/bin/fakeipt"
 : > "$SELF/unit-ipt.log"; FAKE_LOG="$SELF/unit-ipt.log"; export FAKE_LOG
-ipt_add "$SELF/bin/fakeipt" INPUT -p tcp --dport 22 -j ACCEPT
-ipt_add "$SELF/bin/fakeipt" INPUT -p tcp --dport 22 -j ACCEPT
+ipt_head "$SELF/bin/fakeipt" INPUT -p tcp --dport 22 -j ACCEPT
+ipt_head "$SELF/bin/fakeipt" INPUT -p tcp --dport 22 -j ACCEPT
 ipt_head "$SELF/bin/fakeipt" INPUT -i lo -j ACCEPT
 ipt_head "$SELF/bin/fakeipt" INPUT -i lo -j ACCEPT
 chk "重复调用只落两条规则" '2' "$(wc -l < "$SELF/unit-ipt.log" | tr -d ' ')"
@@ -891,16 +891,16 @@ chk "warn_rerun_params_ignored 覆盖 DOMAIN / 保活 / 跳跃间隔键" '1' \
     "$( declare -f warn_rerun_params_ignored | grep -qF 'DOMAIN REALITY_SNI' && \
         declare -f warn_rerun_params_ignored | grep -qF 'TCP_KEEP_ALIVE' && \
         declare -f warn_rerun_params_ignored | grep -qF 'HOP_INTERVAL_MAX' && echo 1 || echo 0 )"
-chk "NAT 键不在「被忽略」名单而在「实时生效」警示里" '1' \
+chk "NAT 键不在「被忽略」名单而在「不受恢复链约束」警示里" '1' \
     "$( _t21_env; RERUN_MODE=keep; declare -A CLI_SET=([NAT_PORTS]=1); \
         _out="$(warn_rerun_params_ignored 2>&1)"; RERUN_MODE=''; \
-        [[ $_out == *'实时生效'* && $_out == *'NAT_PORTS'* \
+        [[ $_out == *'不受「沿用旧配置」恢复链约束'* && $_out == *'NAT_PORTS'* \
            && $_out != *'不会写入配置文件'* ]] && echo 1 || echo 0 )"
 chk "NAT 键与普通键同给时两条告警齐发" '1' \
     "$( _t21_env; RERUN_MODE=keep; declare -A CLI_SET=([NAT_PORTS]=1 [CERT_CN]=1); \
         _out="$(warn_rerun_params_ignored 2>&1)"; RERUN_MODE=''; \
         [[ $_out == *'不会写入配置文件'* && $_out == *'CERT_CN'* \
-           && $_out == *'实时生效'* && $_out == *'NAT_PORTS'* ]] && echo 1 || echo 0 )"
+           && $_out == *'不受「沿用旧配置」恢复链约束'* && $_out == *'NAT_PORTS'* ]] && echo 1 || echo 0 )"
 chk "keep 下降级时明示 config.json 未同步（防三方错位）" '1' \
     "$( declare -f m_reality | grep -qF '重跑模块 8 后才会按新目标重写配置' && echo 1 || echo 0 )"
 chk "SB_STATE_AHEAD 已持久化（跨进程分叉警示）" '1' \
@@ -1100,6 +1100,92 @@ chk "source 载入不消耗调用方位置参数" '2' \
 # 解析抽成 parse_cli_args：探针（verify.sh）source 后显式调用，语义与直接执行一致
 chk "parse_cli_args 显式调用可解析命令行" '1234' \
     "$( bash -c 'source "$1" >/dev/null 2>&1; parse_cli_args --ssh-port 1234 >/dev/null 2>&1; echo $SSH_PORT' _ "$SELF/../vps-init.sh" )"
+
+echo "=========== T30 Round Q 补丁（失败分支可达性 / 文档一致性） ==========="
+# 失败处置分支必须真正可达：systemctl 重启失败若被 errexit 提前退出，回滚/指引就成了死代码
+chk "m_ssh 重启失败交给 is-active 回滚（不裸调）" '2' \
+    "$( declare -f m_ssh | grep -c 'restart ssh.socket || true\|restart sshd || true' )"
+chk "m_genconfig enable/restart 失败交给 is-active 指引" '2' \
+    "$( declare -f m_genconfig | grep -c 'enable --now sing-box > /dev/null 2>&1\|restart sing-box || true' )"
+# --status 只读视图不得因 state.env 缺键被 pipefail 打死
+chk "--status 展示管道无未守卫的 STATE_FILE grep" '0' \
+    "$( grep -F '"$STATE_FILE" 2>/dev/null | sed' "$SELF/../vps-init.sh" | grep -vc '|| true' )"
+# doctor 取不到指纹时明确 warn，不再落进 else 谎报「一致」
+chk "doctor 指纹取不到时降级为 warn" '1' \
+    "$( grep -c '跳过 pinSHA256 比对' "$SELF/../vps-init.sh" )"
+# CF Token 签发用完即清，不残留环境变量传给后续子进程
+chk "CF_Token 签发后 unset" '1' \
+    "$( grep -c 'unset CF_Token' "$SELF/../vps-init.sh" )"
+# 文档一致性：--ips 探测条件、--doctor 清单、curl|bash 不再承诺「自动跳过」
+chk "--ips 帮助写明「只有私网地址」触发探测" '1' \
+    "$( grep -c '只有私网地址（NAT 机型）时' "$SELF/../vps-init.sh" )"
+chk "--doctor 帮助含「状态与凭据」" '1' \
+    "$( grep -c '状态与凭据 / 服务' "$SELF/../vps-init.sh" )"
+chk "文档不再承诺 curl|bash 自动跳过向导" '0' \
+    "$( cat "$SELF/../README.md" "$SELF/../overview.md" | grep -c '自动跳过' )"
+
+echo "=========== T31 Round R 补丁（旅程/状态机/技术债） ==========="
+# 卸载保留的 state（MANAGE_ONLY=1、无 config.json）不是「有旧配置可沿用」：
+# 否则 keep 跳过模块 6、模块 8 再 die「请先执行模块 6」，形成走不通的死循环
+chk "已卸载状态（MANAGE_ONLY=1）不算旧部署" '1' \
+    "$( bash -c 'source "$1" >/dev/null 2>&1; SB_CONF=/nonexistent-config; UUID=abc
+STATE_FILE=$(mktemp); printf "MANAGE_ONLY=\"1\"\nUUID=\"abc\"\n" > "$STATE_FILE"
+has_existing_deployment && echo 0 || echo 1; rm -f "$STATE_FILE"' _ "$SELF/../vps-init.sh" )"
+# 首次部署中途崩溃（state 有凭据、无 MANAGE_ONLY）仍必须有表态才允许覆盖
+chk "部署中途状态仍算旧痕迹" '1' \
+    "$( bash -c 'source "$1" >/dev/null 2>&1; SB_CONF=/nonexistent-config; UUID=abc
+STATE_FILE=$(mktemp); printf "MANAGE_ONLY=\"0\"\nUUID=\"abc\"\n" > "$STATE_FILE"
+has_existing_deployment && echo 1 || echo 0; rm -f "$STATE_FILE"' _ "$SELF/../vps-init.sh" )"
+# --modules 全部无效必须硬失败：静默退出 0 会让自动化把「没执行」当成功
+chk "--modules 全部无效时硬失败（不再静默退出 0）" '1' \
+    "$( declare -f main | grep -qF '_sel_ok == 0' && echo 1 || echo 0 )"
+# --rotate-secrets 不得在参数分支提前覆盖 MODULES_ARG（否则 --modules 在前的告警恒不触发）
+chk "--rotate-secrets 不在解析分支覆盖模块清单" '0' \
+    "$( declare -f parse_cli_args | grep -c 'ROTATE_SECRETS=1; MODULES_ARG' )"
+# caddy 重启失败交给回落自检（_fb_ok）统一裁决，不能被 errexit 抢先退出
+chk "caddy restart 失败交给自检裁决" '1' \
+    "$( declare -f m_reality | grep -c 'systemctl restart caddy || true' )"
+# 死代码清理：ipt_add 已被 ipt_head / ipt_add_nat 取代（自检会验 ipt_head 幂等）
+chk "无调用方的 ipt_add 已删除" '0' \
+    "$( grep -c '^ipt_add()' "$SELF/../vps-init.sh" || true )"
+# 卸载只在回落站确为本脚本部署时删 80 放行（用户自建站点可能同样用 80）
+chk "卸载 80 放行按回落站归属条件化" '3' \
+    "$( declare -f cmd_uninstall | grep -c '_caddy_ours' )"
+# 交付文件被删时 keep 不再假装「保持原样」
+chk "keep 下交付文件缺失会明确告警" '1' \
+    "$( grep -c '交付文件缺失' "$SELF/../vps-init.sh" )"
+# 模块 1 的时区也要落盘（只跑 --modules 1 后重跑不应退回 UTC），且只改这一行
+chk "m_base 用单行持久化保存时区" '1' \
+    "$( declare -f m_base | grep -c 'save_state_key TZ_NAME' )"
+# --bind-all 在 keep 下不生效，必须进「被忽略」名单
+chk "BIND_ALL 在 keep 忽略名单内" '1' \
+    "$( declare -f warn_rerun_params_ignored | grep -c 'BIND_ALL' )"
+
+echo "=========== T32 is_host 拒绝「主机:端口」 ==========="
+# handshake.server 只能是主机名/IP；带端口会被 sing-box 当域名解析，握手必失败
+chk "is_host 拒绝 a.com:443" '0' "$( is_host a.com:443 && echo 1 || echo 0 )"
+chk "is_host 拒绝 1.2.3.4:443" '0' "$( is_host 1.2.3.4:443 && echo 1 || echo 0 )"
+chk "is_host 放行裸 IPv6" '1' "$( is_host 2001:db8::1 && echo 1 || echo 0 )"
+chk "is_host 放行域名与 IPv4" '2' \
+    "$( { is_host a.com && echo 1; is_host 1.2.3.4 && echo 1; } | wc -l | tr -d ' ' )"
+
+echo "=========== T33 Round S 补丁（单行持久化 / 卸载优先 / 指引可达） ==========="
+# save_state_key 只能改目标行：全量 save_state 会把未还原的 CLI 参数写进部署记录
+chk "save_state_key 不覆盖其他键" 'ok' \
+    "$( bash -c 'source "$1" >/dev/null 2>&1; d=$(mktemp -d); STATE_FILE="$d/s.env"
+printf "DOMAIN=\"old\"\nTZ_NAME=\"x\"\nUUID=\"keep\"\n" > "$STATE_FILE"
+TZ_NAME=y; save_state_key TZ_NAME
+grep -q "^DOMAIN=\"old\"$" "$STATE_FILE" && grep -q "^UUID=\"keep\"$" "$STATE_FILE" \
+  && grep -q "^TZ_NAME=\"y\"$" "$STATE_FILE" && echo ok; rm -f "$STATE_FILE"' _ "$SELF/../vps-init.sh" )"
+# --uninstall 优先：同时给 --rotate-secrets --keep-config 也不能 die 掉合法卸载
+chk "--uninstall 下 rotate+keep 不再 die（卸载优先）" '0' \
+    "$( bash -c 'source "$1" >/dev/null 2>&1; parse_cli_args --uninstall --rotate-secrets --keep-config --yes >/dev/null 2>&1; echo $?' _ "$SELF/../vps-init.sh" )"
+# keep 下模块 9 的补写指引必须带 --new-config（keep 会提前 return，不会写文件）
+chk "模块 9 补写指引带 --new-config" '2' \
+    "$( grep -c 'modules 9 --new-config' "$SELF/../vps-init.sh" )"
+# BIND_ALL 与恢复链对齐（keep 下 CLI 值会被 state 打回，才配叫「被忽略」）
+chk "BIND_ALL 在 keep 恢复链内" '1' \
+    "$( declare -f restore_server_params_for_keep | grep -c 'BIND_ALL' )"
 
 echo
 echo "================================================"

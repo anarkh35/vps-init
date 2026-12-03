@@ -12,7 +12,9 @@ curl -fsSL https://raw.githubusercontent.com/anarkh35/vps-init/master/vps-init.s
   && bash vps-init.sh
 ```
 
-> 纯管道 `curl … | bash` 没有 TTY，交互向导会自动跳过，参数必须写全。
+> `curl … | bash` 纯管道执行时**脚本与输入共用同一个 stdin**：交互向导会把脚本文本当答案吃掉，
+> 不可用。要么把参数全部写全 + `--yes`，要么先把脚本落盘再 `bash vps-init.sh`（落盘执行时
+> 才支持用管道喂交互答案，如 `printf '3\n1\n' | bash vps-init.sh`）。
 > NAT 机务必带 `--nat --nat-ports … --nat-map …`（或直接 `--manage-only`）。
 
 ## 常用命令
@@ -32,7 +34,7 @@ bash vps-init.sh --uninstall           # 卸载（加 --purge-state 连状态一
 - **NAT 机型分族适配**：v4/v6 独立端口策略、UDP 端口跳跃、ssh-only 模式
 - **安全默认**：重跑默认沿用旧配置；凭据原子落盘（0600）；实例互斥锁
 - **机器可读**：`--status --json` / `--doctor --json` 输出纯 JSON
-- **六层回归自测**：`bash vps-init.sh --self-test` 或 `.selftest/all.sh`
+- **七层回归自测**：`bash vps-init.sh --self-test` 或 `.selftest/all.sh`
 
 ## 完整教程
 
