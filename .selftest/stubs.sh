@@ -14,6 +14,8 @@
 #     （如 verify.sh 的 verifybin 记账桩）
 # ============================================================
 T="${T:-.selftest}"
+# 沙箱跑在非 systemd 环境（Windows/MSYS）：让被测脚本跳过「systemd 是否 PID 1」预检
+export VPS_INIT_TEST_MODE=1
 
 rm -rf "$T/root" "$T/etc" "$T/var" "$T/usr" "$T/bin"
 mkdir -p "$T/bin" "$T/etc/ssh" "$T/etc/systemd/system" "$T/etc/network" "$T/etc/apt/sources.list.d" \
@@ -25,7 +27,7 @@ printf 'Port 22\nPasswordAuthentication yes\nPermitRootLogin yes\nPubkeyAuthenti
 
 # ---- 通用桩 ----
 mk_stub() { printf '#!/usr/bin/env bash\nexit 0\n' > "$T/bin/$1"; chmod +x "$T/bin/$1"; }
-for c in systemctl apt-get apt iptables ip6tables iptables-save ip6tables-save netfilter-persistent \
+for c in systemctl apt-get apt dpkg iptables ip6tables iptables-save ip6tables-save netfilter-persistent \
          sysctl modprobe ss timedatectl caddy debconf-set-selections fuser \
          fallocate mkswap swapon gpg chown hostname ip tc qrencode journalctl; do mk_stub "$c"; done
 # fuser 返回 1 表示无进程占用锁（Debian 上未锁时的行为）

@@ -5,6 +5,12 @@ SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SCRIPT="$SELF/../vps-init.sh"
 # 渲染回归必须可离线、可重复：不查 GeoIP（否则每次渲染都要等外网，且结果随机房漂移）
 export VPS_INIT_SKIP_GEO=1
+# 状态隔离：本层只测「参数解析 → 渲染」，绝不能继承宿主机真实部署的 state.env
+# （真实 state 里的 HOP_RANGE / CERT_HASH / DOMAIN 会覆盖命令行与预置环境变量，
+#   在已有部署的机器上跑会出现一批与代码无关的假失败）
+export STATE_DIR="$SELF/state-renders"
+mkdir -p "$STATE_DIR"
+command rm -f "$STATE_DIR/state.env"
 # 相对定位：被测脚本与本文件都在仓库内，换机器/换目录都不用改
 PY="$(command -v python3 || command -v python || true)"
 if [[ -z $PY ]]; then

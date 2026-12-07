@@ -588,7 +588,7 @@ chk "单端口仅 SSH 时给出「只够 SSH」告警与迁 SSH 建议" '1' \
         NAT_V6_PORTS=''; NAT_V6_MAP=''; NAT_V4_OPEN=0; NAT_V6_OPEN=1; \
         NAT_V4_SERVICES=''; NAT_V6_SERVICES=''; HOP_RANGE=''; \
         VLESS_PORT=443; HY2_PORT=16407; FALLBACK_PORT=8443; SSH_PORT=30022; \
-        apply_nat_adaptation 2>&1 | grep -q '只够 SSH' && echo 1 || echo 0 )"
+        apply_nat_adaptation 2>&1 | grep -c '只够 SSH' )"
 
 echo
 echo "=========== T19 整机只做管理（MANAGE_ONLY） ==========="
@@ -1186,6 +1186,253 @@ chk "模块 9 补写指引带 --new-config" '2' \
 # BIND_ALL 与恢复链对齐（keep 下 CLI 值会被 state 打回，才配叫「被忽略」）
 chk "BIND_ALL 在 keep 恢复链内" '1' \
     "$( declare -f restore_server_params_for_keep | grep -c 'BIND_ALL' )"
+
+echo "=========== T34 实例锁不得吞掉 stderr ==========="
+# 回归点：exec 9>>lock 2>/dev/null 会把整个 shell 的 stderr 永久重定向到 /dev/null，
+# 之后 warn/err/die 全部静默（真机 Linux 才触发，Windows 无 flock 时被掩盖）
+chk "acquire_instance_lock 后 stderr 仍可用" '1' \
+    "$( bash -c 'source "$1" >/dev/null 2>&1
+STATE_DIR=$(mktemp -d); flock() { return 0; }
+acquire_instance_lock
+warn "stderr-alive" 2>&1' _ "$SELF/../vps-init.sh" | grep -c 'stderr-alive' )"
+chk "锁文件重定向被分组包裹（不污染全局 stderr）" '1' \
+    "$( grep -cF 'if ! { exec 9>>' "$SELF/../vps-init.sh" )"
+
+echo "=========== T35 中断安全 / 防锁死 / 卸载据实 ==========="
+# 信号处理：Ctrl-C / SSH 断开 / SIGTERM 必须清理 .tmp/.new 并给出可继续的提示
+chk "写路径注册 INT/TERM/HUP 与 EXIT 清理" '8' \
+    "$( declare -f main | grep -c "trap 'vpsinit_on_signal\|trap vpsinit_cleanup_tmps EXIT" )"
+chk "登记的临时文件会被清理" 'CLEANED' \
+    "$( bash -c 'source "$1" >/dev/null 2>&1
+t="./.tmp-t35-$$"; : > "$t"; vpsinit_register_tmp "$t"; vpsinit_cleanup_tmps
+[[ -e $t ]] && echo LEAK || echo CLEANED; rm -f "$t"' _ "$SELF/../vps-init.sh" )"
+chk "中断时给出「可重跑继续」提示" '1' \
+    "$( bash -c 'source "$1" >/dev/null 2>&1; vpsinit_on_signal TERM' _ "$SELF/../vps-init.sh" 2>&1 \
+        | grep -c '重跑同一命令即可继续' )"
+# 置 DROP 前必须确认「已建立/关联连接放行」规则存在，否则现有 SSH 会话当场被切断
+chk "DROP 前校验已建立连接放行规则" '1' \
+    "$( declare -f m_firewall | grep -c '已建立/关联连接放行' )"
+# NAT 向导：SSH 外部端口不在清单里必须让用户确认，不能默默继续（否则改端口后锁死）
+chk "向导在 SSH 端口缺失时要求确认" '1' \
+    "$( grep -c '不含 SSH 外部端口' "$SELF/../vps-init.sh" )"
+# keep 早退：配置比进程新时必须提示进程仍加载旧配置
+chk "keep 早退检测配置比进程新" '1' \
+    "$( declare -f m_genconfig | grep -c '比 sing-box 进程启动时间更新' )"
+# 中断分叉标记：证书重写前先落盘 SB_STATE_AHEAD=1；keep 早退要提示
+chk "证书重写前落盘分叉标记" '1' \
+    "$( grep -c 'SB_STATE_AHEAD=1; save_state' "$SELF/../vps-init.sh" )"
+chk "keep 早退提示上次轮换被中断" '1' \
+    "$( declare -f m_genconfig | grep -c '在凭据/证书轮换中途被中断' )"
+# apt：统一用 DPkg::Lock::Timeout 排队；不再用 flock 误判 dpkg 锁
+chk "apt_install 带锁超时" '1' \
+    "$( declare -f apt_install | grep -c 'DPkg::Lock::Timeout=300' )"
+chk "apt 升级调用带锁超时" '1' \
+    "$( grep -c 'apt-get -y -o DPkg::Lock::Timeout=300 upgrade' "$SELF/../vps-init.sh" )"
+chk "卸载 purge 带锁超时" '1' \
+    "$( declare -f cmd_uninstall | grep -c 'DPkg::Lock::Timeout=300' )"
+chk "apt_wait_lock 不再用 flock 误判" '0' \
+    "$( declare -f apt_wait_lock | grep -c 'flock' )"
+# acme.sh：按可执行文件判断，避免目录残留导致「有目录就跳过安装」
+chk "acme.sh 按可执行文件判断是否已装" '1' \
+    "$( grep -c '! -x /root/.acme.sh/acme.sh' "$SELF/../vps-init.sh" )"
+# 卸载：purge 失败必须计入收尾复核，不能继续报「已移除」
+chk "卸载 purge 失败计入收尾复核" '4' \
+    "$( declare -f cmd_uninstall | grep -c '_UNINSTALL_PURGE_FAIL' )"
+chk "锁冲突提示不再教用户删锁文件" '0' \
+    "$( declare -f acquire_instance_lock | grep -c '可删除该锁文件' )"
+
+echo "=========== T36 真实环境差异防护 ==========="
+# systemd 必须是 PID 1：容器/LXC 里 systemctl 存在但全返回假状态
+chk "preflight 校验 systemd 作为 PID 1" '1' \
+    "$( declare -f preflight | grep -c '/run/systemd/system' )"
+chk "preflight 校验 apt-get 与 dpkg" '2' \
+    "$( declare -f preflight | grep -c 'command -v apt-get\|command -v dpkg' )"
+# dpkg 锁文件不存在时不得误判成「一直占锁」
+chk "锁文件缺失视为空闲" '1' \
+    "$( declare -f apt_wait_lock | grep -c 'lock-frontend.*]] || return 0' )"
+# 没有全局 v6 时必须说明没下发 ip6tables 规则
+chk "无全局 v6 时告警未下发 ip6tables" '1' \
+    "$( declare -f m_firewall | grep -c '未下发任何 ip6tables 入站规则' )"
+# socat 只影响 acme standalone，装不上不能阻断模块 7
+chk "socat 安装失败只告警" '1' \
+    "$( grep -c 'socat 安装失败：acme.sh 的 standalone 模式不可用' "$SELF/../vps-init.sh" )"
+# keyring 必须 0644，否则非特权 apt 读不到
+chk "keyring 权限 0644" '1' \
+    "$( grep -c 'chmod 0644 /usr/share/keyrings/caddy-stable-archive-keyring.gpg' "$SELF/../vps-init.sh" )"
+# 覆盖用户已有配置前必须留备份
+chk "jail.local 覆盖前留备份" '1' \
+    "$( grep -c '已备份原有 jail.local' "$SELF/../vps-init.sh" )"
+chk "伪装站 index.html 覆盖前留备份" '1' \
+    "$( grep -c '原 index.html 备份失败' "$SELF/../vps-init.sh" )"
+# fail2ban sshd jail 必须同时覆盖 ssh.service / sshd.service 两种单元名
+chk "fail2ban journalmatch 覆盖两种单元名" '1' \
+    "$( grep -c 'journalmatch = _SYSTEMD_UNIT=ssh.service + _SYSTEMD_UNIT=sshd.service' "$SELF/../vps-init.sh" )"
+# NAT66：v6 只有 ULA/私网地址时也必须按 NAT 适配
+chk "detect_nat 覆盖 NAT66" '1' \
+    "$( declare -f detect_nat | grep -c 'NAT66' )"
+
+echo "=========== T37 预检 / 自动调优 / 保活 / 选择性执行 ==========="
+chk "端口预检忽略自家 sing-box/caddy" '1' \
+    "$( declare -f check_port_conflicts | grep -c 'sing-box\|caddy' )"
+chk "端口冲突默认 die、可显式忽略" '2' \
+    "$( declare -f check_port_conflicts | grep -c 'ignore-port-conflict' )"
+chk "tcpfit 已调优三重判定" '1' \
+    "$( declare -f feature_done | grep -c '99-tcpfit.conf' )"
+chk "tcpfit 自动调优带 --role proxy" '4' \
+    "$( declare -f m_tcp | grep -c 'tune --role proxy' )"
+chk "tcpfit 调优标记进状态文件" '2' \
+    "$( grep -c 'TCPFIT_APPLIED=1; save_state' "$SELF/../vps-init.sh" )"
+chk "保活低内存/NAT 推荐" '1' \
+    "$( bash -c 'source "$1" >/dev/null 2>&1; set +e
+keepalive_recommended; echo $?' _ "$SELF/../vps-init.sh" )"
+chk "保活单元含 Restart=always" '2' \
+    "$( declare -f install_keepalive_if_needed | grep -c 'Restart=always' )"
+chk "看门狗 2 分钟巡检" '1' \
+    "$( declare -f install_keepalive_if_needed | grep -c 'OnUnitActiveSec=2min' )"
+chk "卸载清理保活单元" '2' \
+    "$( declare -f cmd_uninstall | grep -c 'vps-init-keepalive' )"
+chk "--only sub 映射到模块 9" '9' \
+    "$( bash -c 'source "$1" >/dev/null 2>&1; ONLY_FEATURES=sub; apply_only_features; printf %s "$MODULES_ARG"' _ "$SELF/../vps-init.sh" )"
+chk "--only tcpfit 映射到模块 5" '5' \
+    "$( bash -c 'source "$1" >/dev/null 2>&1; ONLY_FEATURES=tcpfit; apply_only_features; printf %s "$MODULES_ARG"' _ "$SELF/../vps-init.sh" )"
+chk "--only 与 --modules 冲突被拒" '1' \
+    "$( bash -c 'source "$1" >/dev/null 2>&1; set +e; ONLY_FEATURES=sub; MODULES_ARG=1; ( apply_only_features ) >/dev/null 2>&1; [[ $? -ne 0 ]] && echo 1 || echo 0' _ "$SELF/../vps-init.sh" )"
+chk "已跑过检测：--rerun-done 强制重跑" '0' \
+    "$( bash -c 'source "$1" >/dev/null 2>&1; TCPFIT_APPLIED=1; RERUN_DONE=1; decide_done tcpfit x; echo $?' _ "$SELF/../vps-init.sh" )"
+chk "已跑过检测：--skip-done 跳过" '1' \
+    "$( bash -c 'source "$1" >/dev/null 2>&1; set +e; TCPFIT_APPLIED=1; SKIP_DONE=1; decide_done tcpfit x; echo $?' _ "$SELF/../vps-init.sh" )"
+
+echo "=========== T38 多客户端订阅 ==========="
+chk "订阅支持四类主流客户端" '9' \
+    "$( declare -f normalize_sub_clients | grep -cE 'sing-box|clash|v2rayn|shadowrocket' )"
+chk "mihomo 归一化为 clash" 'clash' \
+    "$( bash -c 'source "$1" >/dev/null 2>&1; SUB_CLIENTS=mihomo; normalize_sub_clients; printf %s "$SUB_CLIENTS"' _ "$SELF/../vps-init.sh" )"
+chk "v2rayN 输出 base64 订阅" '1' \
+    "$( declare -f write_subscriptions | grep -c 'base64 -w0' )"
+chk "Clash 输出 reality-opts 与 hysteria2" '2' \
+    "$( declare -f write_subscriptions | grep -c 'reality-opts\|type: hysteria2' )"
+chk "小火箭输出明文 URI" '1' \
+    "$( declare -f write_subscriptions | grep -c 'shadowrocket.txt' )"
+chk "订阅目录权限收紧" '1' \
+    "$( declare -f write_subscriptions | grep -c 'chmod -R go-rwx' )"
+chk "交付汇总调用订阅输出" '1' \
+    "$( declare -f m_summary | grep -c 'write_subscriptions' )"
+chk "--no-sub 关闭订阅" '1' \
+    "$( grep -c -- '--no-sub) SUB_CLIENTS=""; CLI_SET\[SUB_CLIENTS\]=1' "$SELF/../vps-init.sh" )"
+
+echo "=========== T39 协议选择 ==========="
+chk "只选 vless 时 hy2 节点被过滤" '1' \
+    "$( bash -c 'source "$1" >/dev/null 2>&1; PROTOCOLS=vless; NAT_ACTIVE=1; NAT_V4_SERVICES=hy2; set +e; nat_ip_needs 1.2.3.4 hy2; echo $?' _ "$SELF/../vps-init.sh" )"
+chk "只选 hy2 时 vless 节点被过滤" '1' \
+    "$( bash -c 'source "$1" >/dev/null 2>&1; PROTOCOLS=hy2; NAT_ACTIVE=1; NAT_V4_SERVICES=vless; set +e; nat_ip_needs 1.2.3.4 vless; echo $?' _ "$SELF/../vps-init.sh" )"
+chk "非法协议被拒" '1' \
+    "$( bash -c 'source "$1" >/dev/null 2>&1; set +e; PROTOCOLS=tuic; ( validate_protocols ) >/dev/null 2>&1; [[ $? -ne 0 ]] && echo 1 || echo 0' _ "$SELF/../vps-init.sh" )"
+chk "重复协议被拒" '1' \
+    "$( bash -c 'source "$1" >/dev/null 2>&1; set +e; PROTOCOLS=vless,vless; ( validate_protocols ) >/dev/null 2>&1; [[ $? -ne 0 ]] && echo 1 || echo 0' _ "$SELF/../vps-init.sh" )"
+chk "服务端入站按协议门控" '4' \
+    "$( declare -f render_config | grep -c 'protocol_enabled' )"
+chk "客户端出站按协议门控" '4' \
+    "$( declare -f render_client_outbounds | grep -c 'protocol_enabled' )"
+chk "防火墙按协议门控" '9' \
+    "$( declare -f m_firewall | grep -c 'protocol_enabled' )"
+chk "摘要节点段按协议门控" '8' \
+    "$( declare -f m_summary | grep -c 'protocol_enabled' )"
+
+echo "=========== T40 交互式功能向导 ==========="
+chk "功能向导存在且仅在 tty 下触发" '2' \
+    "$( declare -f interactive_feature_wizard | grep -c 'stdin_is_tty\|ASSUME_YES' )"
+chk "向导在 NAT 向导之前调用" '1' \
+    "$( declare -f main | grep -c 'interactive_feature_wizard' )"
+chk "协议可选 vless/hy2" '5' \
+    "$( declare -f interactive_feature_wizard | grep -cE 'vless|hy2' )"
+chk "订阅可选四类客户端" '11' \
+    "$( declare -f interactive_feature_wizard | grep -c 'sing-box\|clash\|v2rayn\|shadowrocket' )"
+chk "tcpfit 可选一键调优" '1' \
+    "$( declare -f interactive_feature_wizard | grep -c 'TCPFIT_APPLY=oneclick' )"
+chk "保活按机器推荐" '1' \
+    "$( declare -f interactive_feature_wizard | grep -c 'keepalive_recommended' )"
+chk "端口预检可交互关闭" '1' \
+    "$( declare -f interactive_feature_wizard | grep -c 'PORT_CHECK=0' )"
+chk "keep 模式提示协议漂移" '1' \
+    "$( declare -f m_genconfig | grep -c '与 .* 里的实际协议不一致' )"
+chk "仅 hy2 时提示回落站无作用" '1' \
+    "$( declare -f m_reality | grep -c 'Reality 回落站对 Hysteria2 没有实际作用' )"
+
+echo "=========== T41 NAT 收尾（P0） ==========="
+chk "受限族跳跃提示不再谎称映射失效" '1' \
+    "$( grep -c '受限族仍按 --nat-map' "$SELF/../vps-init.sh" )"
+chk "NAT + --ips 填 BIND_MAP" '10.0.0.5' \
+    "$( bash -c 'source "$1" >/dev/null 2>&1; NAT_ACTIVE=1; IP_LIST=1.2.3.4
+collect_local_addrs() { printf "%s\n" 10.0.0.5; }; detect_ips >/dev/null 2>&1
+printf %s "${BIND_MAP[1.2.3.4]:-}"' _ "$SELF/../vps-init.sh" )"
+chk "非 NAT 时 --ips 不写 BIND_MAP" '0' \
+    "$( bash -c 'source "$1" >/dev/null 2>&1; NAT_ACTIVE=0; IP_LIST=1.2.3.4
+collect_local_addrs() { printf "%s\n" 10.0.0.5; }; detect_ips >/dev/null 2>&1
+printf %s "${#BIND_MAP[@]}"' _ "$SELF/../vps-init.sh" )"
+
+echo "=========== T42 AnyTLS 协议 ==========="
+chk "AnyTLS 进入协议白名单" '6' \
+    "$( grep -c 'vless|hy2|anytls' "$SELF/../vps-init.sh" )"
+chk "AnyTLS 服务端入站" '1' \
+    "$( grep -c '^json_anytls_inbound()' "$SELF/../vps-init.sh" )"
+chk "AnyTLS 客户端出站" '1' \
+    "$( grep -c '^json_anytls_out()' "$SELF/../vps-init.sh" )"
+chk "AnyTLS 链接格式" '1' \
+    "$( declare -f anytls_link_for | grep -c 'anytls://' )"
+chk "AnyTLS 接入防火墙" '2' \
+    "$( declare -f m_firewall | grep -c 'ANYTLS_PORT' )"
+chk "AnyTLS 接入 NAT 端口清单" '1' \
+    "$( declare -f apply_nat_adaptation | grep -c 'ANYTLS_PORT' )"
+chk "AnyTLS 接入订阅" '1' \
+    "$( declare -f write_subscriptions | grep -c 'type: anytls' )"
+chk "向导可选 AnyTLS" '3' \
+    "$( declare -f interactive_feature_wizard | grep -cF 'anytls' )"
+chk "AnyTLS 凭据轮换" '1' \
+    "$( declare -f rotate_session_credentials | grep -c 'ANYTLS_PW' )"
+chk "三协议同时渲染" '3' \
+    "$( bash "$SELF/../vps-init.sh" --print-outbounds --ips 1.2.3.4 --protocols vless,hy2,anytls 2>/dev/null | grep -o '"type": "[a-z0-9-]*"' | grep -cE 'vless|hysteria2|anytls' )"
+
+echo "=========== T43 节点增删 / 清单 ==========="
+chk "--node-add 追加协议" 'vless,anytls' \
+    "$( bash -c 'source "$1" >/dev/null 2>&1; PROTOCOLS=vless; NODE_OP=add; NODE_PROTO=anytls; apply_node_op; printf %s "$PROTOCOLS"' _ "$SELF/../vps-init.sh" )"
+chk "--node-add 幂等" 'vless' \
+    "$( bash -c 'source "$1" >/dev/null 2>&1; PROTOCOLS=vless; NODE_OP=add; NODE_PROTO=vless; apply_node_op; printf %s "$PROTOCOLS"' _ "$SELF/../vps-init.sh" )"
+chk "--node-del 移除协议" 'vless' \
+    "$( bash -c 'source "$1" >/dev/null 2>&1; PROTOCOLS=vless,hy2; NODE_OP=del; NODE_PROTO=hy2; apply_node_op; printf %s "$PROTOCOLS"' _ "$SELF/../vps-init.sh" )"
+chk "--node-del 不能删最后一个" '1' \
+    "$( bash -c 'source "$1" >/dev/null 2>&1; set +e; PROTOCOLS=vless; NODE_OP=del; NODE_PROTO=vless; ( apply_node_op ) >/dev/null 2>&1; [[ $? -ne 0 ]] && echo 1 || echo 0' _ "$SELF/../vps-init.sh" )"
+chk "节点清单包含协议与端口" '2' \
+    "$( declare -f show_node_list | grep -c '协议\|端口' )"
+
+echo "=========== T44 NAT P1 收尾 ==========="
+chk "ssh-only 族登记外部 SSH 端口" '1' \
+    "$( declare -f interactive_nat_wizard | grep -c 'SSH 外部端口（内外同号' )"
+chk "卸载清扫残留整段 DNAT" '1' \
+    "$( declare -f cmd_uninstall | grep -c '残留端口跳跃 DNAT' )"
+chk "doctor 报告残留 DNAT" '1' \
+    "$( declare -f cmd_doctor | grep -c '发现残留端口跳跃 DNAT' )"
+
+echo "=========== T45 Shadowsocks 2022 ==========="
+chk "SS2022 进入协议白名单" '6' \
+    "$( grep -c 'vless|hy2|anytls|ss' "$SELF/../vps-init.sh" )"
+chk "SS2022 服务端入站" '1' \
+    "$( grep -c '^json_ss_inbound()' "$SELF/../vps-init.sh" )"
+chk "SS2022 客户端出站" '1' \
+    "$( grep -c '^json_ss_out()' "$SELF/../vps-init.sh" )"
+chk "SS2022 链接为 SIP002" '1' \
+    "$( declare -f ss_link_for | grep -c 'ss://' )"
+chk "SS2022 方法为 2022-blake3-aes-128-gcm" '1' \
+    "$( grep -c '2022-blake3-aes-128-gcm' "$SELF/../vps-init.sh" )"
+chk "SS2022 接入防火墙" '5' \
+    "$( declare -f m_firewall | grep -c 'SS_PORT' )"
+chk "SS2022 接入订阅（Clash type ss）" '1' \
+    "$( declare -f write_subscriptions | grep -c 'type: ss' )"
+chk "向导可选 SS2022" '1' \
+    "$( declare -f interactive_feature_wizard | grep -cF '4 | ss' )"
+chk "节点增删支持 ss" '1' \
+    "$( declare -f apply_node_op | grep -cF 'anytls | ss' )"
+chk "四协议同时渲染" '4' \
+    "$( bash "$SELF/../vps-init.sh" --print-outbounds --ips 1.2.3.4 --protocols vless,hy2,anytls,ss 2>/dev/null | grep -o '"type": "[a-z0-9-]*"' | grep -cE 'vless|hysteria2|anytls|shadowsocks' )"
 
 echo
 echo "================================================"
