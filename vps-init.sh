@@ -529,7 +529,7 @@ init_defaults() {
     RERUN_DONE="${RERUN_DONE:-0}"
     NODE_LIST="${NODE_LIST:-0}"
     ONLY_KEEPALIVE="${ONLY_KEEPALIVE:-0}"
-    NODE_LIST="${NODE_LIST:-0}"
+    TUI="${TUI:-0}"
 
     # §3 下载行为
     FETCH_RETRIES="${FETCH_RETRIES:-3}"        # 单个 URL 的最大尝试次数
@@ -896,6 +896,7 @@ usage() {
                         重跑时若未指定上面任一模式，一律按「沿用旧配置」处理（绝不自动覆盖）
   --print-config        仅渲染服务端 sing-box 配置到 stdout
   --print-outbounds     仅渲染客户端 outbounds 到 stdout（可配 --ips，或 IP=1.2.3.4 环境变量）
+  --tui                 打开终端图形面板（whiptail/dialog；零常驻、零端口）
   --status              查看当前机器配置状态（不修改任何东西）
   --doctor              一键体检（只读）：状态与凭据 / 服务 / 配置校验 / 监听端口 /
                         防火墙关键规则 / 证书与指纹 / 客户端域名解析 / NAT 端口清单；
@@ -1615,6 +1616,7 @@ parse_cli_args() {
                 shift 2;;
             --only) need_val "$@"; ONLY_FEATURES="$2"; shift 2;;
             --node-list) NODE_LIST=1; shift;;
+            --tui) TUI=1; shift;;
             --node-add) need_val "$@"; NODE_OP="add"; NODE_PROTO="$2"; shift 2;;
             --node-del) need_val "$@"; NODE_OP="del"; NODE_PROTO="$2"; shift 2;;
             --protocols) need_val "$@"; PROTOCOLS="${2// /}"; shift 2;;
@@ -2954,6 +2956,109 @@ EOF
     systemctl enable sing-box >/dev/null 2>&1 || true
     KEEPALIVE=1; save_state
     ok "sing-box 保活已开启（Restart=always + 2 分钟看门狗）"
+}
+
+# ============================================================
+# TUI 面板（whiptail / dialog，零常驻、零端口）
+# ============================================================
+tui_bin() {
+    if command -v whiptail >/dev/null 2>&1; then printf whiptail
+    elif command -v dialog >/dev/null 2>&1; then printf dialog
+    else return 1; fi
+}
+tui_self() { printf '%s' "${BASH_SOURCE[0]:-$0}"; }
+tui_msg() { local b; b="$(tui_bin)" || return 0; "$b" --title "vps-init" --msgbox "$1" 16 76; }
+tui_pause() { tui_msg "${1:-完成}"; }
+tui_confirm() { local b; b="$(tui_bin)" || return 1; "$b" --title "确认" --yesno "$1" 14 76; }
+
+tui_protocols() {
+    local b; b="$(tui_bin)" || return 1
+    local -a opts=(
+        vless "VLESS-Reality" "$([[ ,$PROTOCOLS, == *,vless,* ]] && echo ON || echo OFF)"
+        hy2 "Hysteria2" "$([[ ,$PROTOCOLS, == *,hy2,* ]] && echo ON || echo OFF)"
+        anytls "AnyTLS" "$([[ ,$PROTOCOLS, == *,anytls,* ]] && echo ON || echo OFF)"
+        ss "Shadowsocks 2022" "$([[ ,$PROTOCOLS, == *,ss,* ]] && echo ON || echo OFF)"
+        tuic "TUIC" "$([[ ,$PROTOCOLS, == *,tuic,* ]] && echo ON || echo OFF)"
+    )
+    local sel; sel="$("$b" --title "协议选择" --checklist "空格勾选，回车确认" 18 70 8 "${opts[@]}" 3>&1 1>&2 2>&3)" || return 0
+    sel="${sel//\"/}"; sel="${sel// /,}"; sel="${sel#,}"; sel="${sel%,}"
+    [[ -n $sel ]] || { tui_msg "至少保留一个协议"; return 0; }
+    [[ $sel == "$PROTOCOLS" ]] && { tui_msg "协议未变化"; return 0; }
+    tui_confirm "协议将改为：${sel}
+
+会重跑模块 3/6/8/9 并生成新配置（凭据保留）。继续？" || return 0
+    bash "$(tui_self)" --yes --protocols "$sel" --only singbox --new-config
+    tui_pause "协议已更新：${sel}"
+}
+
+tui_nodes() { tui_msg "$(bash "$(tui_self)" --node-list 2>&1)"; }
+
+tui_sub() {
+    local b; b="$(tui_bin)" || return 1
+    local sel; sel="$("$b" --title "订阅输出" --checklist "选择客户端（空格勾选）" 18 70 6 \
+        sing-box "sing-box outbounds" ON clash "Clash / mihomo" ON \
+        v2rayn "v2rayN（base64）" ON shadowrocket "Shadowrocket" ON 3>&1 1>&2 2>&3)" || return 0
+    sel="${sel//\"/}"; sel="${sel// /,}"; sel="${sel#,}"; sel="${sel%,}"
+    [[ -n $sel ]] || { tui_msg "未选择客户端"; return 0; }
+    bash "$(tui_self)" --yes --only summary --sub-clients "$sel"
+    tui_pause "订阅已生成：/root/vps-init.sub/"
+}
+
+tui_tcpfit() {
+    local b; b="$(tui_bin)" || return 1
+    local c; c="$("$b" --title "TCP 调优" --menu "选择操作" 16 70 6 \
+        1 "基础调优（快）" 2 "一键调优（约 10 分钟）" 3 "查看状态" 4 "回滚到基线" 3>&1 1>&2 2>&3)" || return 0
+    case "$c" in
+        1) bash "$(tui_self)" --yes --only tcpfit --tcpfit-apply; tui_pause "基础调优完成";;
+        2) bash "$(tui_self)" --yes --only tcpfit --tcpfit-oneclick; tui_pause "一键调优结束（日志 /var/cache/vps-init/tcpfit-oneclick.log）";;
+        3) local o; o="$(command -v tcpfit >/dev/null 2>&1 && tcpfit status 2>&1 || echo 'tcpfit 未安装')"; tui_msg "$o";;
+        4) tui_confirm "回滚 TCP 调优到出厂状态？" && { command -v tcpfit >/dev/null 2>&1 && tcpfit rollback 2>&1 | tail -20; tui_pause "已回滚"; } || true;;
+    esac
+}
+
+tui_keepalive() {
+    local b; b="$(tui_bin)" || return 1
+    local c; c="$("$b" --title "sing-box 保活" --menu "选择操作" 14 70 4 1 "开启" 2 "关闭" 3 "查看状态" 3>&1 1>&2 2>&3)" || return 0
+    case "$c" in
+        1) bash "$(tui_self)" --yes --only keepalive --keepalive on; tui_pause "保活已开启";;
+        2) bash "$(tui_self)" --yes --only keepalive --keepalive off; tui_pause "保活已关闭";;
+        3) local o; o="$(systemctl is-active vps-init-keepalive.timer 2>/dev/null; ls -l /etc/systemd/system/sing-box.service.d/20-keepalive.conf 2>/dev/null)"; tui_msg "${o:-未启用}";;
+    esac
+}
+
+tui_deploy() {
+    local b; b="$(tui_bin)" || return 1
+    local sel; sel="$("$b" --title "部署 / 重跑" --checklist "选择要执行的模块" 24 78 10 \
+        1 "系统基线" ON 2 "SSH 加固" ON 3 "防火墙" ON 4 "fail2ban" ON 5 "TCP 调优" ON \
+        6 "sing-box + 凭据" ON 7 "Reality 回落站" ON 8 "生成配置" ON 9 "交付汇总" ON 3>&1 1>&2 2>&3)" || return 0
+    local mods; mods="$(printf '%s' "$sel" | tr -d '"' | tr ' ' ',' | sed 's/^,//; s/,$//')"
+    [[ -n $mods ]] || { tui_msg "未选择模块"; return 0; }
+    bash "$(tui_self)" --yes --modules "$mods"
+    tui_pause "所选模块执行完毕"
+}
+
+run_tui() {
+    local b; b="$(tui_bin)" || die "缺少 whiptail/dialog：apt-get install -y whiptail（或 dialog）后重试"
+    local src; src="$(tui_self)"
+    while true; do
+        local c
+        c="$("$b" --title "vps-init TUI" --menu "sing-box 开荒管理" 22 80 10 \
+            1 "状态概览" 2 "协议管理（5 种协议）" 3 "节点清单" \
+            4 "订阅输出（4 类客户端）" 5 "TCP 调优" 6 "sing-box 保活" \
+            7 "端口占用预检" 8 "部署 / 重跑模块" 9 "查看交付信息" 0 "退出" 3>&1 1>&2 2>&3)" || break
+        case "$c" in
+            1) tui_msg "$(bash "$src" --status 2>&1)";;
+            2) tui_protocols;;
+            3) tui_nodes;;
+            4) tui_sub;;
+            5) tui_tcpfit;;
+            6) tui_keepalive;;
+            7) tui_msg "$(bash "$src" --status --json 2>/dev/null | head -20)";;
+            8) tui_deploy;;
+            9) tui_msg "$( [[ -f /root/vps-init.info ]] && head -40 /root/vps-init.info || echo '尚无交付文件（未部署或未执行模块 9）')";;
+            0) break;;
+        esac
+    done
 }
 
 # ============================================================
@@ -7253,11 +7358,19 @@ fill_render_placeholders() {
     REALITY_DEST_PORT="${REALITY_DEST_PORT:-8443}"
     CERT_CN="${CERT_CN:-bing.com}"
     UUID="${UUID:-00000000-0000-4000-8000-000000000000}"
-    REALITY_PRIV="${REALITY_PRIV:-PRIVATEKEY}"
-    REALITY_PUB="${REALITY_PUB:-PUBLICKEY}"
+    # 占位值必须是「语法合法」的：--print-config 常被用来离线预览并被
+    # sing-box check 校验，非法占位（如 PRIVATEKEY / missing psk）会让校验必然失败，
+    # 把「占位符」误报成「配置写错」。这里用一次性的测试密钥对/PSK，绝不用于真实部署。
+    REALITY_PRIV="${REALITY_PRIV:-WB3YDKsW4-b_VF1cfCqu5QUeKE_x_fql6G3R9SXi3Wo}"
+    REALITY_PUB="${REALITY_PUB:-64iV32NB5dyNoONgFNb4Lf_YWx8Id46ssUH4N8JubEs}"
     SHORT_ID="${SHORT_ID:-0123456789abcdef}"
     HY2_PW="${HY2_PW:-changeme}"
     OBFS_PW="${OBFS_PW:-changeme}"
+    ANYTLS_PW="${ANYTLS_PW:-changeme}"
+    # SS2022 要求 16 字节 key 的 base64；TUIC 要求标准 UUID
+    SS_PW="${SS_PW:-2rMIz/E4JJklMxp3u5qn9g==}"
+    TUIC_UUID="${TUIC_UUID:-00000000-0000-4000-8000-000000000000}"
+    TUIC_PW="${TUIC_PW:-changeme}"
 }
 
 main() {
@@ -7277,6 +7390,14 @@ main() {
         else
             warn "--rotate-secrets 是写操作，与只读命令（--status / --doctor / --print-*）同用时不会执行；请单独运行"
         fi
+    fi
+
+    if [[ ${TUI:-0} -eq 1 ]]; then
+        [[ $EUID -eq 0 ]] || die "TUI 需要 root（sudo -i 后执行）"
+        preflight
+        load_state
+        run_tui
+        exit 0
     fi
 
     if [[ -n $PRINT_OUTBOUNDS ]]; then

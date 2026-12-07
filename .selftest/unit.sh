@@ -1454,6 +1454,26 @@ chk "节点增删支持 tuic" '2' \
 chk "五协议同时渲染" '5' \
     "$( bash "$SELF/../vps-init.sh" --print-outbounds --ips 1.2.3.4 --protocols vless,hy2,anytls,ss,tuic 2>/dev/null | grep -o '"type": "[a-z0-9-]*"' | grep -cE 'vless|hysteria2|anytls|shadowsocks|tuic' )"
 
+echo "=========== T47 TUI ==========="
+chk "TUI 入口 --tui" '1' \
+    "$( grep -c -- '--tui) TUI=1' "$SELF/../vps-init.sh" )"
+chk "TUI 主循环存在" '1' \
+    "$( grep -c '^run_tui()' "$SELF/../vps-init.sh" )"
+chk "TUI 协议面板" '1' \
+    "$( declare -f tui_protocols | grep -c 'checklist' )"
+chk "TUI 订阅面板" '1' \
+    "$( declare -f tui_sub | grep -c 'checklist' )"
+chk "TUI tcpfit 面板" '2' \
+    "$( declare -f tui_tcpfit | grep -c '一键调优' )"
+chk "TUI 保活面板" '1' \
+    "$( declare -f tui_keepalive | grep -c 'vps-init-keepalive' )"
+chk "TUI 模块面板" '1' \
+    "$( declare -f tui_deploy | grep -c -- '--modules' )"
+chk "TUI 入口做 root 校验" '1' \
+    "$( declare -f main | grep -c 'TUI 需要 root' )"
+chk "帮助包含 --tui" '1' \
+    "$( grep -c -- '--tui                 打开终端图形面板' "$SELF/../vps-init.sh" )"
+
 echo
 echo "================================================"
 printf '通过 %d 项，失败 %d 项\n' "$pass" "$fail"
