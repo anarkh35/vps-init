@@ -1326,16 +1326,16 @@ chk "只选 vless 时 hy2 节点被过滤" '1' \
 chk "只选 hy2 时 vless 节点被过滤" '1' \
     "$( bash -c 'source "$1" >/dev/null 2>&1; PROTOCOLS=hy2; NAT_ACTIVE=1; NAT_V4_SERVICES=vless; set +e; nat_ip_needs 1.2.3.4 vless; echo $?' _ "$SELF/../vps-init.sh" )"
 chk "非法协议被拒" '1' \
-    "$( bash -c 'source "$1" >/dev/null 2>&1; set +e; PROTOCOLS=tuic; ( validate_protocols ) >/dev/null 2>&1; [[ $? -ne 0 ]] && echo 1 || echo 0' _ "$SELF/../vps-init.sh" )"
+    "$( bash -c 'source "$1" >/dev/null 2>&1; set +e; PROTOCOLS=trojan; ( validate_protocols ) >/dev/null 2>&1; [[ $? -ne 0 ]] && echo 1 || echo 0' _ "$SELF/../vps-init.sh" )"
 chk "重复协议被拒" '1' \
     "$( bash -c 'source "$1" >/dev/null 2>&1; set +e; PROTOCOLS=vless,vless; ( validate_protocols ) >/dev/null 2>&1; [[ $? -ne 0 ]] && echo 1 || echo 0' _ "$SELF/../vps-init.sh" )"
-chk "服务端入站按协议门控" '4' \
+chk "服务端入站按协议门控" '5' \
     "$( declare -f render_config | grep -c 'protocol_enabled' )"
-chk "客户端出站按协议门控" '4' \
+chk "客户端出站按协议门控" '5' \
     "$( declare -f render_client_outbounds | grep -c 'protocol_enabled' )"
-chk "防火墙按协议门控" '9' \
+chk "防火墙按协议门控" '11' \
     "$( declare -f m_firewall | grep -c 'protocol_enabled' )"
-chk "摘要节点段按协议门控" '8' \
+chk "摘要节点段按协议门控" '10' \
     "$( declare -f m_summary | grep -c 'protocol_enabled' )"
 
 echo "=========== T40 交互式功能向导 ==========="
@@ -1433,6 +1433,26 @@ chk "节点增删支持 ss" '1' \
     "$( declare -f apply_node_op | grep -cF 'anytls | ss' )"
 chk "四协议同时渲染" '4' \
     "$( bash "$SELF/../vps-init.sh" --print-outbounds --ips 1.2.3.4 --protocols vless,hy2,anytls,ss 2>/dev/null | grep -o '"type": "[a-z0-9-]*"' | grep -cE 'vless|hysteria2|anytls|shadowsocks' )"
+
+echo "=========== T46 TUIC ==========="
+chk "TUIC 进入协议白名单" '6' \
+    "$( grep -c 'vless|hy2|anytls|ss|tuic' "$SELF/../vps-init.sh" )"
+chk "TUIC 服务端入站" '1' \
+    "$( grep -c '^json_tuic_inbound()' "$SELF/../vps-init.sh" )"
+chk "TUIC 客户端出站" '1' \
+    "$( grep -c '^json_tuic_out()' "$SELF/../vps-init.sh" )"
+chk "TUIC 链接格式" '1' \
+    "$( declare -f tuic_link_for | grep -c 'tuic://' )"
+chk "TUIC 接入防火墙（UDP）" '1' \
+    "$( declare -f m_firewall | grep -c 'dport \"\$TUIC_PORT\"' )"
+chk "TUIC 接入订阅（Clash type tuic）" '1' \
+    "$( declare -f write_subscriptions | grep -c 'type: tuic' )"
+chk "向导可选 TUIC" '1' \
+    "$( declare -f interactive_feature_wizard | grep -cF '5 | tuic' )"
+chk "节点增删支持 tuic" '2' \
+    "$( declare -f apply_node_op | grep -cF 'tuic' )"
+chk "五协议同时渲染" '5' \
+    "$( bash "$SELF/../vps-init.sh" --print-outbounds --ips 1.2.3.4 --protocols vless,hy2,anytls,ss,tuic 2>/dev/null | grep -o '"type": "[a-z0-9-]*"' | grep -cE 'vless|hysteria2|anytls|shadowsocks|tuic' )"
 
 echo
 echo "================================================"

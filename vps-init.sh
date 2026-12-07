@@ -137,8 +137,8 @@ apply_only_features() {
 apply_node_op() {
     [[ -n ${NODE_OP:-} ]] || return 0
     case "${NODE_PROTO,,}" in
-        vless|hy2|anytls|ss) ;;
-        *) die "--node-${NODE_OP} 只支持 vless / hy2 / anytls / ss（收到: ${NODE_PROTO}）";;
+        vless|hy2|anytls|ss|tuic) ;;
+        *) die "--node-${NODE_OP} 只支持 vless / hy2 / anytls / ss / tuic（收到: ${NODE_PROTO}）";;
     esac
     local proto="${NODE_PROTO,,}" cur=",${PROTOCOLS:-},"
     if [[ $NODE_OP == add ]]; then
@@ -157,7 +157,7 @@ apply_node_op() {
 # 节点清单（只读）：协议 / 端口 / 每族端口策略
 show_node_list() {
     printf '协议      : %s\n' "${PROTOCOLS:-}"
-    printf '端口      : vless %s / hy2 %s / anytls %s / ss %s\n' "$VLESS_PORT" "$HY2_PORT" "$ANYTLS_PORT" "$SS_PORT"
+    printf '端口      : vless %s / hy2 %s / anytls %s / ss %s / tuic %s\n' "$VLESS_PORT" "$HY2_PORT" "$ANYTLS_PORT" "$SS_PORT" "$TUIC_PORT"
     printf 'Reality   : %s -> %s:%s\n' "$REALITY_SNI" "$REALITY_DEST" "$REALITY_DEST_PORT"
     printf 'NAT       : v4 %s / v6 %s\n' "$(family_state_desc 4)" "$(family_state_desc 6)"
     printf '节点链接  : bash vps-init.sh --print-outbounds（或查看 /root/vps-init.info）\n'
@@ -169,7 +169,7 @@ validate_protocols() {
     local p seen=""
     [[ -n ${PROTOCOLS:-} ]] || die "--protocols 不能为空（示例: --protocols vless,hy2）"
     for p in ${PROTOCOLS//,/ }; do
-        case $p in vless|hy2|anytls|ss) ;; *) die "--protocols 只支持 vless / hy2 / anytls / ss（收到: $p）";; esac
+        case $p in vless|hy2|anytls|ss|tuic) ;; *) die "--protocols 只支持 vless / hy2 / anytls / ss / tuic（收到: $p）";; esac
         [[ ,$seen, == *,$p,* ]] && die "--protocols 有重复项: $p"
         seen+="${seen:+,}$p"
     done
@@ -190,6 +190,7 @@ check_port_conflicts() {
     protocol_enabled hy2 && items+=("udp:${HY2_PORT}:hy2")
     protocol_enabled anytls && items+=("tcp:${ANYTLS_PORT}:anytls")
     protocol_enabled ss && items+=("tcp:${SS_PORT}:ss")
+    protocol_enabled tuic && items+=("udp:${TUIC_PORT}:tuic")
     [[ ${MOD_ON[6]:-0} -eq 1 || ${MOD_ON[7]:-0} -eq 1 ]] && items+=("tcp:${FALLBACK_PORT}:fallback")
     for proto in "${items[@]}"; do
         IFS=: read -r _p port _name <<<"$proto"
@@ -402,6 +403,9 @@ init_defaults() {
     SS_PORT="${SS_PORT:-8445}"
     SS_PW="${SS_PW:-}"
     SS_METHOD="2022-blake3-aes-128-gcm"
+    TUIC_PORT="${TUIC_PORT:-8446}"
+    TUIC_UUID="${TUIC_UUID:-}"
+    TUIC_PW="${TUIC_PW:-}"
     HY2_PORT="${HY2_PORT:-16407}"
     FALLBACK_PORT="${FALLBACK_PORT:-8443}"
     HOP_RANGE="${HOP_RANGE:-30000:50000}"
@@ -1049,7 +1053,7 @@ need_nat_v4_services() { # <spec>
     for it in "${items[@]}"; do
         it="${it// /}"; it="${it,,}"
         case "$it" in
-            vless|hy2|anytls|ss|ssh-only) ;;
+            vless|hy2|anytls|ss|tuic|ssh-only) ;;
             *) die "--nat-v4-services 只支持 vless / hy2 / ssh-only，逗号分隔（收到: $spec）";;
         esac
     done
@@ -1066,7 +1070,7 @@ need_nat_v6_services() { # <spec> —— v6 受限族的同类校验
     for it in "${items[@]}"; do
         it="${it// /}"; it="${it,,}"
         case "$it" in
-            vless|hy2|anytls|ss|ssh-only) ;;
+            vless|hy2|anytls|ss|tuic|ssh-only) ;;
             *) die "--nat-v6-services 只支持 vless / hy2 / ssh-only，逗号分隔（收到: $spec）";;
         esac
     done
@@ -1087,7 +1091,7 @@ parse_nat_map() { # <spec> 形如 vless=30443,hy2=30444,ssh=30022
             || die "--nat-map 每项应为「服务=外部端口」，如 vless=30443（收到: $it）"
         k="${it%%=*}"; v="${it#*=}"; k="${k,,}"
         case "$k" in
-            vless|hy2|anytls|ss|ssh|fallback) ;;
+            vless|hy2|anytls|ss|tuic|ssh|fallback) ;;
             *) die "--nat-map 未知服务「$k」：只支持 vless / hy2 / ssh / fallback";;
         esac
         is_port "$v" || die "--nat-map 的 ${k} 外部端口非法：$v"
@@ -1133,7 +1137,7 @@ parse_nat_map6() { # <spec> 形如 vless=31443,hy2=31444,ssh=31022
             || die "--nat-v6-map 每项应为「服务=外部端口」，如 vless=31443（收到: $it）"
         k="${it%%=*}"; v="${it#*=}"; k="${k,,}"
         case "$k" in
-            vless|hy2|anytls|ss|ssh|fallback) ;;
+            vless|hy2|anytls|ss|tuic|ssh|fallback) ;;
             *) die "--nat-v6-map 未知服务「$k」：只支持 vless / hy2 / ssh / fallback";;
         esac
         is_port "$v" || die "--nat-v6-map 的 ${k} 外部端口非法：$v"
@@ -1152,6 +1156,7 @@ client_port_for() { # <vless|hy2|ssh|fallback> <ip>
         vless)    internal="$VLESS_PORT";;
         anytls)   internal="$ANYTLS_PORT";;
         ss)       internal="$SS_PORT";;
+        tuic)     internal="$TUIC_PORT";;
         hy2)      internal="$HY2_PORT";;
         ssh)      internal="$SSH_PORT";;
         fallback) internal="$FALLBACK_PORT";;
@@ -1369,6 +1374,7 @@ validate_settings() {
     need_port "--hy2-port"      "$HY2_PORT"
     need_port "--anytls-port"   "$ANYTLS_PORT"
     need_port "--ss-port"       "$SS_PORT"
+    need_port "--tuic-port"     "$TUIC_PORT"
     need_port "--fallback-port" "$FALLBACK_PORT"
     need_hop_range
     # state.env 里的 NAT 参数同样要校验，不能只在 CLI 解析时查。
@@ -1514,6 +1520,7 @@ parse_cli_args() {
             --hy2-port) need_val "$@"; need_port "--hy2-port" "$2"; HY2_PORT="$2"; shift 2;;
             --anytls-port) need_val "$@"; need_port "--anytls-port" "$2"; ANYTLS_PORT="$2"; shift 2;;
             --ss-port) need_val "$@"; need_port "--ss-port" "$2"; SS_PORT="$2"; shift 2;;
+            --tuic-port) need_val "$@"; need_port "--tuic-port" "$2"; TUIC_PORT="$2"; shift 2;;
             --fallback-port) need_val "$@"; need_port "--fallback-port" "$2"; FALLBACK_PORT="$2"; shift 2;;
             --hop-range) need_val "$@"; HOP_RANGE="$2"; need_hop_range; shift 2;;
             --no-hop) HOP_RANGE=""; shift;;
@@ -1662,7 +1669,7 @@ fi
 # ===== §8 状态存取 =====
 # STATE_KEYS 是**唯一**的持久化清单：save_state 与 load_state 都由它派生，
 # 避免"写的时候漏一个键、读的时候多一个键"这种只有跑到线上才发现的偏差。
-STATE_KEYS=(SSH_PORT TZ_NAME VLESS_PORT HY2_PORT ANYTLS_PORT SS_PORT FALLBACK_PORT HOP_RANGE IP_LIST BIND_ALL \
+STATE_KEYS=(SSH_PORT TZ_NAME VLESS_PORT HY2_PORT ANYTLS_PORT SS_PORT TUIC_PORT FALLBACK_PORT HOP_RANGE IP_LIST BIND_ALL \
     NAT_MODE NAT_PORTS NAT_MAP NAT_V4_OPEN NAT_V6_OPEN \
     NAT_V6_PORTS NAT_V6_MAP NAT_V4_SERVICES NAT_V6_SERVICES MANAGE_ONLY \
     UP_MBPS DOWN_MBPS HOP_INTERVAL HOP_INTERVAL_MAX TCP_KEEP_ALIVE TCP_KEEP_ALIVE_INTERVAL \
@@ -1670,7 +1677,7 @@ STATE_KEYS=(SSH_PORT TZ_NAME VLESS_PORT HY2_PORT ANYTLS_PORT SS_PORT FALLBACK_PO
     CLIENT_DOMAIN CLIENT_DOMAIN_V4 CLIENT_DOMAIN_V6 CLIENT_DOMAIN_FORCE_IP ACME_CA ACME_EMAIL WEB_PAGE \
     REALITY_SNI REALITY_DEST REALITY_DEST_PORT CERT_CN \
     UUID REALITY_PRIV REALITY_PUB SHORT_ID HY2_PW OBFS_PW CERT_HASH CERT_SHA256 NODE_NAME SB_STATE_AHEAD \
-    TCPFIT_APPLIED KEEPALIVE SUB_CLIENTS SUB_ITEMS PROTOCOLS ANYTLS_PW SS_PW)
+    TCPFIT_APPLIED KEEPALIVE SUB_CLIENTS SUB_ITEMS PROTOCOLS ANYTLS_PW SS_PW TUIC_UUID TUIC_PW)
 
 # 节点凭据清单：选择「生成新配置」且执行模块 6 时全部重新生成，让旧客户端配置与分享链接作废。
 # 与 STATE_KEYS 分开——前者是「需要持久化」的清单，这里是「生成新配置时必须轮换」的清单。
@@ -1708,7 +1715,7 @@ regen_credentials() { # [force] force=1 时连命令行显式指定的值也清�
 rotate_session_credentials() {
     local k
     CRED_ROTATED=0
-    for k in UUID SHORT_ID HY2_PW OBFS_PW ANYTLS_PW SS_PW; do
+    for k in UUID SHORT_ID HY2_PW OBFS_PW ANYTLS_PW SS_PW TUIC_UUID TUIC_PW; do
         [[ -n ${!k:-} ]] && CRED_ROTATED=1
         printf -v "$k" '%s' ''
     done
@@ -2633,6 +2640,7 @@ m_firewall() {
             protocol_enabled anytls && ipt_head "$fw" INPUT -p tcp --dport "$ANYTLS_PORT" -j ACCEPT
             protocol_enabled ss && ipt_head "$fw" INPUT -p tcp --dport "$SS_PORT" -j ACCEPT
             protocol_enabled ss && ipt_head "$fw" INPUT -p udp --dport "$SS_PORT" -j ACCEPT
+            protocol_enabled tuic && ipt_head "$fw" INPUT -p udp --dport "$TUIC_PORT" -j ACCEPT
         fi
         # 跳跃段只下发给「端口全开放」的那一族：受限族既没转发整段 UDP，也没必要放行。
         local hop_fw=1
@@ -2711,6 +2719,7 @@ m_firewall() {
             protocol_enabled hy2 && _chk_ports+=("$HY2_PORT")
             protocol_enabled anytls && _chk_ports+=("$ANYTLS_PORT")
             protocol_enabled ss && _chk_ports+=("$SS_PORT")
+            protocol_enabled tuic && _chk_ports+=("$TUIC_PORT")
             for chk_p in "${_chk_ports[@]}"; do
                 [[ -n $chk_p ]] || continue
                 "$chk_fw" -C INPUT -p tcp --dport "$chk_p" -j ACCEPT 2>/dev/null \
@@ -3041,6 +3050,8 @@ EOF
     [[ -n $HY2_PW    ]] || HY2_PW="$(sing-box generate rand 16 --base64)"
     [[ -n $ANYTLS_PW ]] || ANYTLS_PW="$(sing-box generate rand 16 --base64)"
     [[ -n $SS_PW ]] || SS_PW="$(sing-box generate rand 16 --base64)"
+    [[ -n $TUIC_UUID ]] || TUIC_UUID="$(sing-box generate uuid)"
+    [[ -n $TUIC_PW ]] || TUIC_PW="$(sing-box generate rand 16 --base64)"
     [[ -n $OBFS_PW   ]] || OBFS_PW="$(sing-box generate rand 16 --base64)"
     if [[ -z $REALITY_PRIV || -z $REALITY_PUB ]]; then
         local kp; kp="$(sing-box generate reality-keypair)"
@@ -3975,11 +3986,12 @@ nat_port_report() { # 分族端口清单（stdout，供交付摘要 / --status�
             continue
         fi
         printf '    %s：受限，固定端口清单 [%s]\n' "$fam" "${spec:-未给，请自行确认已转发}"
-        for k in vless hy2 anytls ss fallback ssh; do
+        for k in vless hy2 anytls ss tuic fallback ssh; do
             case "$k" in
                 vless)    internal="$VLESS_PORT";    proto="TCP" ;;
                 anytls)   internal="$ANYTLS_PORT";   proto="TCP" ;;
                 ss)       internal="$SS_PORT";       proto="TCP" ;;
+                tuic)     internal="$TUIC_PORT";     proto="UDP" ;;
                 hy2)      internal="$HY2_PORT";      proto="UDP" ;;
                 fallback) internal="$FALLBACK_PORT"; proto="TCP" ;;
                 ssh)      internal="$SSH_PORT";      proto="TCP" ;;
@@ -4079,12 +4091,12 @@ apply_nat_adaptation() {
             spec="$NAT_V6_PORTS"; svc="$NAT_V6_SERVICES"
         fi
         hit=0
-        for k in vless hy2 anytls ss fallback ssh; do
+        for k in vless hy2 anytls ss tuic fallback ssh; do
             # 已声明 ssh-only 的族只核对 SSH，不再为代理服务刷无意义的转发提醒
             [[ $svc == ssh-only && $k != ssh ]] && continue
             # 本次没有启用的协议不参与"端口清单是否覆盖"的判定
-            [[ $k == vless || $k == hy2 || $k == anytls || $k == ss ]] && ! protocol_enabled "$k" && continue
-            case $k in vless) p=$VLESS_PORT;; hy2) p=$HY2_PORT;; anytls) p=$ANYTLS_PORT;; ss) p=$SS_PORT;; fallback) p=$FALLBACK_PORT;; ssh) p=$SSH_PORT;; esac
+            [[ $k == vless || $k == hy2 || $k == anytls || $k == ss || $k == tuic ]] && ! protocol_enabled "$k" && continue
+            case $k in vless) p=$VLESS_PORT;; hy2) p=$HY2_PORT;; anytls) p=$ANYTLS_PORT;; ss) p=$SS_PORT;; tuic) p=$TUIC_PORT;; fallback) p=$FALLBACK_PORT;; ssh) p=$SSH_PORT;; esac
             if [[ $fam == v4 ]]; then ext="${NAT_EXT[$k]:-$p}"; else ext="${NAT_EXT6[$k]:-$p}"; fi
             if nat_ports_contains "$ext" "$spec"; then
                 [[ $k != ssh && -n $spec ]] && hit=1
@@ -4145,7 +4157,7 @@ interactive_feature_wizard() {
     ask_yn "是否自定义协议 / 订阅 / 调优 / 保活设置？" n || return 0
     hr
     # 1) 协议
-    local p; p="$(ask "启用协议：1=vless  2=hy2  3=anytls  4=ss（逗号分隔）" "1,2")"
+    local p; p="$(ask "启用协议：1=vless  2=hy2  3=anytls  4=ss  5=tuic（逗号分隔）" "1,2")"
     local _p="" _t
     for _t in ${p//,/ }; do
         case "$_t" in
@@ -4153,6 +4165,7 @@ interactive_feature_wizard() {
             2|hy2)   _p+="${_p:+,}hy2";;
             3|anytls) _p+="${_p:+,}anytls";;
             4|ss)     _p+="${_p:+,}ss";;
+            5|tuic)   _p+="${_p:+,}tuic";;
             *) warn "忽略未知协议选项: $_t";;
         esac
     done
@@ -4343,9 +4356,9 @@ interactive_nat_wizard() {
         # ---- 交互式为各服务选择外部端口 ----
         printf '  为 %s 的每个服务指定外部端口；内外同号就直接回车。\n' "$label"
         map=""; svc=""
-        for k in vless hy2 anytls ss fallback ssh; do
+        for k in vless hy2 anytls ss tuic fallback ssh; do
             case $k in
-                vless) defp="$VLESS_PORT";; hy2) defp="$HY2_PORT";; anytls) defp="$ANYTLS_PORT";; ss) defp="$SS_PORT";;
+                vless) defp="$VLESS_PORT";; hy2) defp="$HY2_PORT";; anytls) defp="$ANYTLS_PORT";; ss) defp="$SS_PORT";; tuic) defp="$TUIC_PORT";;
                 fallback) defp="$FALLBACK_PORT";; ssh) defp="$SSH_PORT";;
             esac
             while true; do
@@ -4494,6 +4507,26 @@ json_ss_inbound() { # <listen> <index>
     j_obj '        ' "${m[@]}"
 }
 
+json_tuic_inbound() { # <listen> <index>
+    local listen="$1" idx="$2"
+    [[ -n $listen ]] || die "内部错误：json_tuic_inbound 的 listen 为空"
+    local -a m=()
+    m+=("$(j_kv type tuic)")
+    m+=("$(j_kv tag "tuic-in-${idx}")")
+    m+=("$(j_kv listen "$listen")")
+    m+=("$(j_lit listen_port "$TUIC_PORT")")
+    m+=("\"users\": $(j_arr '            ' \
+        "$(j_obj '                ' "$(j_kv uuid "$TUIC_UUID")" "$(j_kv password "$TUIC_PW")")")")
+    m+=("$(j_kv congestion_control bbr)")
+    m+=("\"tls\": $(j_obj '            ' \
+        "$(j_lit enabled true)" \
+        "$(j_kv server_name "$CERT_CN")" \
+        "$(j_kv certificate_path "${SB_DIR}/cert.crt")" \
+        "$(j_kv key_path "${SB_DIR}/private.key")" \
+        "\"alpn\": $(j_arr '                ' '"h3"')")")
+    j_obj '        ' "${m[@]}"
+}
+
 # ---------- §13 通用监听地址 ----------
 # 有些精简镜像把 IPv6 在内核里关掉了，此时 bind "::" 会失败、sing-box 直接起不来，
 # 统一走这个入口退化为 "0.0.0.0"。判断不了时（非 Linux / 无该 proc 节点）按可用处理。
@@ -4565,6 +4598,7 @@ render_config() {
     protocol_enabled vless && parts+=("$(json_vless_inbound "$(listen_any)" 0)")
     protocol_enabled anytls && parts+=("$(json_anytls_inbound "$(listen_any)" 0)")
     protocol_enabled ss && parts+=("$(json_ss_inbound "$(listen_any)" 0)")
+    protocol_enabled tuic && parts+=("$(json_tuic_inbound "$(listen_any)" 0)")
     # hy2：仅在同族多地址时按 IP 拆分；单 IP 用本地/通配地址，tag 固定 hy2-in-0。
     # 是否拆分看 HY2_SPLIT_BY_IP，不要比较地址字符串（单 v4 的 0.0.0.0 != :: 会误判）。
     if protocol_enabled hy2; then
@@ -4596,13 +4630,13 @@ render_config() {
 #   前缀 = 机房所在城市（自动识别，见 detect_location），或用户显式给的 --node-name
 #   中段 = v4 / v6；同族有多个地址时才加序号，且用点号分隔（v6.1 / v6.2 / v6.3）
 #   后缀 = -vl / -hy2
-T_HY2=(); T_VL=(); T_ANY=(); T_SS=(); NODE_PREFIX=""
+T_HY2=(); T_VL=(); T_ANY=(); T_SS=(); T_TUIC=(); NODE_PREFIX=""
 build_node_tags() {
     # 同一进程内已算过就跳过：m_summary 先算一次，render_client_outbounds 内部还会再调一次。
     # 第二次若发生在 $(...) 子 shell 里，机房识别失败时的手动输入只会写进子 shell，
     # 父 shell 的 save_state 又把 NODE_NAME 覆盖回空值 —— 等于白问一场。
     if [[ ${NODE_TAGS_READY:-0} -eq 1 && ${#T_VL[@]} -eq ${#NODE_IPS[@]} ]]; then return 0; fi
-    T_HY2=(); T_VL=(); T_ANY=(); T_SS=(); NODE_PREFIX=""
+    T_HY2=(); T_VL=(); T_ANY=(); T_SS=(); T_TUIC=(); NODE_PREFIX=""
     local n4=0 n6=0 i4=0 i6=0 x base
     # 前缀按「主地址」判定一次，所有节点共用：
     # 同一台机器的 v4/v6 通常落在同一机房，逐个查反而会得到两套名字。
@@ -4628,6 +4662,7 @@ build_node_tags() {
         T_VL+=("${prefix} ${base}-vl")
         T_ANY+=("${prefix} ${base}-any")
         T_SS+=("${prefix} ${base}-ss")
+        T_TUIC+=("${prefix} ${base}-tuic")
     done
     NODE_TAGS_READY=1
     return 0
@@ -4740,34 +4775,38 @@ render_client_outbounds() {
 
     # v4 端口不足时可以只生成部分协议的 v4 节点；tag 仍按 NODE_IPS 全量构建以保持索引对齐，
     # 这里只挑出真正要下发的索引。顺序不变：先全部 vless，再全部 hy2。
-    local -a sel=() parts=() vl_i=() hy_i=() any_i=() ss_i=()
+    local -a sel=() parts=() vl_i=() hy_i=() any_i=() ss_i=() tuic_i=()
     local i x
     for i in "${!NODE_IPS[@]}"; do
         protocol_enabled vless && nat_ip_needs "${NODE_IPS[$i]}" vless && vl_i+=("$i")
         protocol_enabled hy2   && nat_ip_needs "${NODE_IPS[$i]}" hy2  && hy_i+=("$i")
         protocol_enabled anytls && nat_ip_needs "${NODE_IPS[$i]}" anytls && any_i+=("$i")
         protocol_enabled ss && nat_ip_needs "${NODE_IPS[$i]}" ss && ss_i+=("$i")
+        protocol_enabled tuic && nat_ip_needs "${NODE_IPS[$i]}" tuic && tuic_i+=("$i")
     done
     # 两族都被过滤（例如都声明 ssh-only）时配置物理无解：直接报错，
     # 绝不靠保底硬塞一个注定连不上的节点、还让 selector 默认指向它。
-    if (( ${#vl_i[@]} + ${#hy_i[@]} + ${#any_i[@]} + ${#ss_i[@]} == 0 )); then
+    if (( ${#vl_i[@]} + ${#hy_i[@]} + ${#any_i[@]} + ${#ss_i[@]} + ${#tuic_i[@]} == 0 )); then
         die "没有任何地址族能承载代理节点（v4 / v6 均为 ssh-only 或全被过滤）：请至少保留一族可跑代理，或让服务商增加外部端口；单端口被 SSH 独占时可把 SSH 迁到另一族、把该端口让给 vless"
     fi
     for i in "${vl_i[@]}";  do sel+=("\"$(json_escape "${T_VL[$i]}")\""); done
     for i in "${hy_i[@]}";  do sel+=("\"$(json_escape "${T_HY2[$i]}")\""); done
     for i in "${any_i[@]}"; do sel+=("\"$(json_escape "${T_ANY[$i]}")\""); done
     for i in "${ss_i[@]}";  do sel+=("\"$(json_escape "${T_SS[$i]}")\""); done
+    for i in "${tuic_i[@]}"; do sel+=("\"$(json_escape "${T_TUIC[$i]}")\""); done
     for i in "${vl_i[@]}";  do parts+=("$(json_vless_out "${NODE_IPS[$i]}" "${T_VL[$i]}")"); done
     for i in "${hy_i[@]}";  do parts+=("$(json_hy2_out "${NODE_IPS[$i]}" "${T_HY2[$i]}")"); done
     for i in "${any_i[@]}"; do parts+=("$(json_anytls_out "${NODE_IPS[$i]}" "${T_ANY[$i]}")"); done
     for i in "${ss_i[@]}";  do parts+=("$(json_ss_out "${NODE_IPS[$i]}" "${T_SS[$i]}")"); done
+    for i in "${tuic_i[@]}"; do parts+=("$(json_tuic_out "${NODE_IPS[$i]}" "${T_TUIC[$i]}")"); done
 
     # selector：默认走第一个实际生成的 vless（若只生成 hy2 则退到第一个 hy2）
-    local def d0="${vl_i[0]:-}" h0="${hy_i[0]:-}" a0="${any_i[0]:-}" s0="${ss_i[0]:-}"
+    local def d0="${vl_i[0]:-}" h0="${hy_i[0]:-}" a0="${any_i[0]:-}" s0="${ss_i[0]:-}" t0="${tuic_i[0]:-}"
     if [[ -n $d0 ]]; then def="${T_VL[$d0]}"
     elif [[ -n $h0 ]]; then def="${T_HY2[$h0]}"
     elif [[ -n $a0 ]]; then def="${T_ANY[$a0]}"
-    else def="${T_SS[$s0]}"; fi
+    elif [[ -n $s0 ]]; then def="${T_SS[$s0]}"
+    else def="${T_TUIC[$t0]}"; fi
     local selector; selector="$(j_obj '        ' \
         "$(j_kv type selector)" \
         "$(j_kv tag "${prefix} select")" \
@@ -4840,6 +4879,9 @@ m_genconfig() {
     fi
     if protocol_enabled ss; then
         [[ -n $SS_PW ]] || die "缺少凭据（SS2022 密码），请先执行模块 6"
+    fi
+    if protocol_enabled tuic; then
+        [[ -n $TUIC_UUID && -n $TUIC_PW ]] || die "缺少凭据（TUIC UUID / 密码），请先执行模块 6"
     fi
 
     detect_ips
@@ -5110,6 +5152,9 @@ m_summary() {
         if protocol_enabled ss; then
             printf '  SS2022        : 单实例，监听 %s，端口 %s（%s）\n' "$la" "$SS_PORT" "$SS_METHOD"
         fi
+        if protocol_enabled tuic; then
+            printf '  TUIC          : 单实例，监听 %s，端口 %s（UDP/QUIC）\n' "$la" "$TUIC_PORT"
+        fi
         if protocol_enabled hy2; then
             if [[ ${HY2_SPLIT_BY_IP:-0} -eq 0 ]]; then
                 printf '  Hysteria2     : 单实例，监听 %s（单 IP，未绑定公网地址），端口 %s\n' \
@@ -5203,6 +5248,16 @@ m_summary() {
                 printf '  %s\n' "$(ss_link_for "$i")"
             done
         fi
+        if protocol_enabled tuic; then
+            hr
+            printf '[TUIC 节点链接（每个可用 IP 一条）]\n'
+            printf '  UUID      : %s\n  密码      : %s\n  端口      : %s（UDP）\n' "$TUIC_UUID" "$TUIC_PW" "$TUIC_PORT"
+            local i
+            for i in "${!NODE_IPS[@]}"; do
+                nat_ip_needs "${NODE_IPS[$i]}" tuic || continue
+                printf '  %s\n' "$(tuic_link_for "$i")"
+            done
+        fi
         hr
         printf '[sing-box 客户端 outbounds —— 可直接复制]\n'
         printf '  节点名前缀：%s（自动识别机房城市；识别失败可交互手动输入，或用 --node-name 指定）\n' "$node_prefix_used"
@@ -5264,6 +5319,30 @@ m_summary() {
         done
     fi
     save_state
+}
+
+json_tuic_out() { # <ip> <tag>
+    local ip="$1" tag="$2"
+    [[ -n $ip ]] || die "内部错误：json_tuic_out 的 ip 为空"
+    local host; host="$(client_host_for "$ip")"
+    local -a m=()
+    m+=("$(j_kv type tuic)")
+    m+=("$(j_kv tag "$tag")")
+    m+=("$(j_kv server "$host")")
+    m+=("$(j_lit server_port "$(client_port_for tuic "$ip")")")
+    m+=("$(j_kv uuid "$TUIC_UUID")")
+    m+=("$(j_kv password "$TUIC_PW")")
+    m+=("$(j_kv congestion_control bbr)")
+    m+=("$(j_kv udp_relay_mode native)")
+    local -a tls=("$(j_lit enabled true)" "$(j_kv server_name "$CERT_CN")" "\"alpn\": $(j_arr '                ' '"h3"')")
+    if [[ -n $CERT_HASH ]]; then
+        tls+=("$(j_lit insecure false)")
+        tls+=("\"certificate_public_key_sha256\": $(j_arr '                ' "\"$(json_escape "$CERT_HASH")\"")")
+    else
+        tls+=("$(j_lit insecure true)")
+    fi
+    m+=("\"tls\": $(j_obj '            ' "${tls[@]}")")
+    j_obj '        ' "${m[@]}"
 }
 
 vless_link_for() { # <index>
@@ -5329,6 +5408,7 @@ write_subscriptions() {
         nat_ip_needs "${NODE_IPS[$i]}" hy2 && links+=("$(hy2_link_for "$i")")
         nat_ip_needs "${NODE_IPS[$i]}" anytls && links+=("$(anytls_link_for "$i")")
         nat_ip_needs "${NODE_IPS[$i]}" ss && links+=("$(ss_link_for "$i")")
+        nat_ip_needs "${NODE_IPS[$i]}" tuic && links+=("$(tuic_link_for "$i")")
     done
     ( umask 077; mkdir -p "$dir" )
     ( umask 077; printf '%s\n' "${links[@]}" > "$dir/links.txt" )
@@ -5380,6 +5460,16 @@ write_subscriptions() {
                     printf '    password: "%s"\n' "$(yaml_escape "$SS_PW")"
                     printf '    udp: true\n'
                 fi
+                if nat_ip_needs "${NODE_IPS[$i]}" tuic; then
+                    printf '  - name: "%s"\n' "$(yaml_escape "${T_TUIC[$i]}")"
+                    printf '    type: tuic\n'
+                    printf '    server: %s\n' "$(client_host_for "${NODE_IPS[$i]}")"
+                    printf '    port: %s\n' "$(client_port_for tuic "${NODE_IPS[$i]}")"
+                    printf '    uuid: %s\n' "$TUIC_UUID"
+                    printf '    password: "%s"\n' "$(yaml_escape "$TUIC_PW")"
+                    printf '    congestion-controller: bbr\n    udp-relay-mode: native\n'
+                    printf '    sni: %s\n    skip-cert-verify: true\n    alpn://n      - h3\n' "$CERT_CN"
+                fi
                 if nat_ip_needs "${NODE_IPS[$i]}" anytls; then
                     printf '  - name: "%s"\n' "$(yaml_escape "${T_ANY[$i]}")"
                     printf '    type: anytls\n'
@@ -5397,6 +5487,7 @@ write_subscriptions() {
                 nat_ip_needs "${NODE_IPS[$i]}" hy2 && printf '      - "%s"\n' "$(yaml_escape "${T_HY2[$i]}")"
                 nat_ip_needs "${NODE_IPS[$i]}" anytls && printf '      - "%s"\n' "$(yaml_escape "${T_ANY[$i]}")"
                 nat_ip_needs "${NODE_IPS[$i]}" ss && printf '      - "%s"\n' "$(yaml_escape "${T_SS[$i]}")"
+                nat_ip_needs "${NODE_IPS[$i]}" tuic && printf '      - "%s"\n' "$(yaml_escape "${T_TUIC[$i]}")"
             done
             printf 'rules:/n  - MATCH,PROXY\n'
           } > "$y"
@@ -5432,6 +5523,14 @@ ss_link_for() { # <index>
     printf 'ss://%s@%s:%s#%s' "$userinfo" \
         "$(link_host "$(client_host_for "${NODE_IPS[$i]}")")" \
         "$(client_port_for ss "${NODE_IPS[$i]}")" "$(urlenc "${T_SS[$i]}")"
+}
+
+tuic_link_for() { # <index>
+    local i="$1"
+    printf 'tuic://%s:%s@%s:%s?congestion_control=bbr&alpn=h3&sni=%s&insecure=1#%s' \
+        "$TUIC_UUID" "$(urlenc "$TUIC_PW")" \
+        "$(link_host "$(client_host_for "${NODE_IPS[$i]}")")" \
+        "$(client_port_for tuic "${NODE_IPS[$i]}")" "$CERT_CN" "$(urlenc "${T_TUIC[$i]}")"
 }
 
 anytls_link_for() { # <index>
