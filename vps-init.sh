@@ -531,6 +531,8 @@ init_defaults() {
     ONLY_KEEPALIVE="${ONLY_KEEPALIVE:-0}"
     TUI="${TUI:-0}"
     PRESERVE_SECRETS="${PRESERVE_SECRETS:-0}"
+    BIND_ADDR_V4="${BIND_ADDR_V4:-}"
+    BIND_ADDR_V6="${BIND_ADDR_V6:-}"
 
     # §3 下载行为
     FETCH_RETRIES="${FETCH_RETRIES:-3}"        # 单个 URL 的最大尝试次数
@@ -899,6 +901,8 @@ usage() {
   --print-outbounds     仅渲染客户端 outbounds 到 stdout（可配 --ips，或 IP=1.2.3.4 环境变量）
   --tui                 打开终端图形面板（whiptail/dialog；零常驻、零端口）
   --preserve-secrets    与 --new-config 搭配：只补缺失凭据，不清空已有凭据（增删协议用）
+  --bind-addr-v4 ADDR   多网卡/NAT：显式指定服务端 bind 的本机 v4 地址（默认按默认路由推断）
+  --bind-addr-v6 ADDR   同上，v6（多网卡或策略路由时必须显式给，避免选错落地地址）
   --status              查看当前机器配置状态（不修改任何东西）
   --doctor              一键体检（只读）：状态与凭据 / 服务 / 配置校验 / 监听端口 /
                         防火墙关键规则 / 证书与指纹 / 客户端域名解析 / NAT 端口清单；
@@ -1620,6 +1624,8 @@ parse_cli_args() {
             --node-list) NODE_LIST=1; shift;;
             --tui) TUI=1; shift;;
             --preserve-secrets) PRESERVE_SECRETS=1; shift;;
+            --bind-addr-v4) need_val "$@"; BIND_ADDR_V4="$2"; shift 2;;
+            --bind-addr-v6) need_val "$@"; BIND_ADDR_V6="$2"; shift 2;;
             --node-add) need_val "$@"; NODE_OP="add"; NODE_PROTO="$2"; shift 2;;
             --node-del) need_val "$@"; NODE_OP="del"; NODE_PROTO="$2"; shift 2;;
             --protocols) need_val "$@"; PROTOCOLS="${2// /}"; shift 2;;
@@ -1682,7 +1688,8 @@ STATE_KEYS=(SSH_PORT TZ_NAME VLESS_PORT HY2_PORT ANYTLS_PORT SS_PORT TUIC_PORT F
     CLIENT_DOMAIN CLIENT_DOMAIN_V4 CLIENT_DOMAIN_V6 CLIENT_DOMAIN_FORCE_IP ACME_CA ACME_EMAIL WEB_PAGE \
     REALITY_SNI REALITY_DEST REALITY_DEST_PORT CERT_CN \
     UUID REALITY_PRIV REALITY_PUB SHORT_ID HY2_PW OBFS_PW CERT_HASH CERT_SHA256 NODE_NAME SB_STATE_AHEAD \
-    TCPFIT_APPLIED KEEPALIVE SUB_CLIENTS SUB_ITEMS PROTOCOLS ANYTLS_PW SS_PW TUIC_UUID TUIC_PW)
+    TCPFIT_APPLIED KEEPALIVE SUB_CLIENTS SUB_ITEMS PROTOCOLS ANYTLS_PW SS_PW TUIC_UUID TUIC_PW \
+    BIND_ADDR_V4 BIND_ADDR_V6)
 
 # 节点凭据清单：选择「生成新配置」且执行模块 6 时全部重新生成，让旧客户端配置与分享链接作废。
 # 与 STATE_KEYS 分开——前者是「需要持久化」的清单，这里是「生成新配置时必须轮换」的清单。
@@ -3949,13 +3956,35 @@ detect_ips() {
 # 优先用默认路由的源地址：NAT 机型上，宿主把公网地址的入站流量
 # DNAT 到本机默认路由所用的那张网卡，正是这个地址。
 # 退化：取该族第一个私网地址；都没有则返回空（该族无可 bind 地址）。
+# 地址所属网卡名（取不到返回空）
+addr_iface() { # <ip>
+    local ip="$1" out
+    command -v ip >/dev/null 2>&1 || return 0
+    out="$(ip -o addr show 2>/dev/null | awk -v a="$ip" '$4 ~ ("^" a "/") {print $2; exit}' || true)"
+    printf '%s' "${out%%@*}"
+}
+# 容器/虚拟网卡：默认路由落点在这些网卡上时，不能拿来当服务端 bind 地址
+iface_is_virtual() { # <iface>
+    [[ $1 =~ ^(lo|docker|veth|br-|cni|flannel|kube|virbr|vmnet|tun|tap) ]] && return 0
+    return 1
+}
+
 local_bind_addr() { # <4|6> [候选私网地址...]
     local fam="$1"; shift
-    local probe="1.1.1.1" src=""
+    # 1) 显式覆盖优先：多网卡/策略路由只有用户自己知道该 bind 哪个地址
+    if [[ $fam == 4 && -n ${BIND_ADDR_V4:-} ]]; then printf '%s' "$BIND_ADDR_V4"; return 0; fi
+    if [[ $fam == 6 && -n ${BIND_ADDR_V6:-} ]]; then printf '%s' "$BIND_ADDR_V6"; return 0; fi
+    local probe="1.1.1.1" src="" ifc=""
     [[ $fam == 6 ]] && probe="2606:4700::1"
     src="$(ip -"$fam" route get "$probe" 2>/dev/null \
            | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}' || true)"
-    if [[ -n $src ]]; then printf '%s' "$src"; return 0; fi
+    if [[ -n $src ]]; then
+        ifc="$(addr_iface "$src")"
+        # 容器网卡上的源地址不是宿主对外的落地地址；继续走候选分支
+        if [[ -z $ifc ]] || ! iface_is_virtual "$ifc"; then
+            printf '%s' "$src"; return 0
+        fi
+    fi
     local a
     for a in "$@"; do
         [[ -z $a ]] && continue
@@ -3964,6 +3993,7 @@ local_bind_addr() { # <4|6> [候选私网地址...]
         else
             [[ $a == *:* ]] && continue
         fi
+        [[ -n ${BIND_ADDR_V4:-}${BIND_ADDR_V6:-} ]] || true
         printf '%s' "$a"; return 0
     done
     return 0

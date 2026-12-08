@@ -1490,6 +1490,18 @@ chk "TUI 标题显示服务状态" '1' \
 chk "帮助包含 --preserve-secrets" '5' \
     "$( grep -c -- '--preserve-secrets' "$SELF/../vps-init.sh" )"
 
+echo "=========== T49 NAT 多网卡 ==========="
+chk "显式 bind 地址优先（v4）" '10.9.9.9' \
+    "$( bash -c 'source "$1" >/dev/null 2>&1; BIND_ADDR_V4=10.9.9.9; local_bind_addr 4 10.0.0.5' _ "$SELF/../vps-init.sh" )"
+chk "显式 bind 地址优先（v6）" 'fd00::9' \
+    "$( bash -c 'source "$1" >/dev/null 2>&1; BIND_ADDR_V6=fd00::9; local_bind_addr 6 fd00::5' _ "$SELF/../vps-init.sh" )"
+chk "容器网卡识别" '1' \
+    "$( bash -c 'source "$1" >/dev/null 2>&1; iface_is_virtual docker0 && echo 1 || echo 0' _ "$SELF/../vps-init.sh" )"
+chk "物理网卡不误判" '0' \
+    "$( bash -c 'source "$1" >/dev/null 2>&1; iface_is_virtual eth0 && echo 1 || echo 0' _ "$SELF/../vps-init.sh" )"
+chk "CLI 提供 bind 地址覆盖" '4' \
+    "$( grep -c -- '--bind-addr-v' "$SELF/../vps-init.sh" )"
+
 echo
 echo "================================================"
 printf '通过 %d 项，失败 %d 项\n' "$pass" "$fail"
