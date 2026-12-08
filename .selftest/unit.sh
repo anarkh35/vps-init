@@ -1474,6 +1474,22 @@ chk "TUI 入口做 root 校验" '1' \
 chk "帮助包含 --tui" '1' \
     "$( grep -c -- '--tui                 打开终端图形面板' "$SELF/../vps-init.sh" )"
 
+echo "=========== T48 TUI 优化 / 保留凭据 ==========="
+chk "--preserve-secrets 只补缺失凭据" '1' \
+    "$( declare -f m_singbox | grep -c 'PRESERVE_SECRETS' )"
+chk "TUI 协议面板使用保留凭据" '2' \
+    "$( declare -f tui_protocols | grep -c 'preserve-secrets' )"
+chk "TUI 端口预检是真检查" '2' \
+    "$( declare -f tui_ports | grep -c 'ss -H\|被占用' )"
+chk "TUI 菜单使用端口预检" '1' \
+    "$( declare -f run_tui | grep -c 'tui_ports' )"
+chk "TUI 部署面板可选 keep/new" '1' \
+    "$( declare -f tui_deploy | grep -c 'config-mode' )"
+chk "TUI 标题显示服务状态" '1' \
+    "$( declare -f run_tui | grep -c 'sing-box: ' )"
+chk "帮助包含 --preserve-secrets" '5' \
+    "$( grep -c -- '--preserve-secrets' "$SELF/../vps-init.sh" )"
+
 echo
 echo "================================================"
 printf '通过 %d 项，失败 %d 项\n' "$pass" "$fail"

@@ -530,6 +530,7 @@ init_defaults() {
     NODE_LIST="${NODE_LIST:-0}"
     ONLY_KEEPALIVE="${ONLY_KEEPALIVE:-0}"
     TUI="${TUI:-0}"
+    PRESERVE_SECRETS="${PRESERVE_SECRETS:-0}"
 
     # §3 下载行为
     FETCH_RETRIES="${FETCH_RETRIES:-3}"        # 单个 URL 的最大尝试次数
@@ -897,6 +898,7 @@ usage() {
   --print-config        仅渲染服务端 sing-box 配置到 stdout
   --print-outbounds     仅渲染客户端 outbounds 到 stdout（可配 --ips，或 IP=1.2.3.4 环境变量）
   --tui                 打开终端图形面板（whiptail/dialog；零常驻、零端口）
+  --preserve-secrets    与 --new-config 搭配：只补缺失凭据，不清空已有凭据（增删协议用）
   --status              查看当前机器配置状态（不修改任何东西）
   --doctor              一键体检（只读）：状态与凭据 / 服务 / 配置校验 / 监听端口 /
                         防火墙关键规则 / 证书与指纹 / 客户端域名解析 / NAT 端口清单；
@@ -1617,6 +1619,7 @@ parse_cli_args() {
             --only) need_val "$@"; ONLY_FEATURES="$2"; shift 2;;
             --node-list) NODE_LIST=1; shift;;
             --tui) TUI=1; shift;;
+            --preserve-secrets) PRESERVE_SECRETS=1; shift;;
             --node-add) need_val "$@"; NODE_OP="add"; NODE_PROTO="$2"; shift 2;;
             --node-del) need_val "$@"; NODE_OP="del"; NODE_PROTO="$2"; shift 2;;
             --protocols) need_val "$@"; PROTOCOLS="${2// /}"; shift 2;;
@@ -2986,8 +2989,11 @@ tui_protocols() {
     [[ $sel == "$PROTOCOLS" ]] && { tui_msg "协议未变化"; return 0; }
     tui_confirm "协议将改为：${sel}
 
-会重跑模块 3/6/8/9 并生成新配置（凭据保留）。继续？" || return 0
-    bash "$(tui_self)" --yes --protocols "$sel" --only singbox --new-config
+会重跑模块 3/6/8/9 并生成新配置：
+- 已有协议凭据保留（--preserve-secrets），旧客户端继续可用
+- 新增协议会自动生成缺失的密码
+继续？" || return 0
+    bash "$(tui_self)" --yes --protocols "$sel" --only singbox --new-config --preserve-secrets
     tui_pause "协议已更新：${sel}"
 }
 
@@ -3026,6 +3032,17 @@ tui_keepalive() {
     esac
 }
 
+tui_ports() {
+    local out="" p o
+    for p in "$VLESS_PORT" "$HY2_PORT" "$ANYTLS_PORT" "$SS_PORT" "$TUIC_PORT" "$FALLBACK_PORT"; do
+        o="$(ss -H -lntup 2>/dev/null | awk -v p=":${p}$" '$4 ~ p {print $NF; exit}' || true)"
+        if [[ -z $o ]]; then out+="${p}: 空闲\n"
+        elif [[ $o == *sing-box* || $o == *caddy* ]]; then out+="${p}: 本脚本服务占用（${o}）\n"
+        else out+="${p}: 被占用 → ${o}\n"; fi
+    done
+    tui_msg "${out:-无法读取端口状态（ss 不可用）}"
+}
+
 tui_deploy() {
     local b; b="$(tui_bin)" || return 1
     local sel; sel="$("$b" --title "部署 / 重跑" --checklist "选择要执行的模块" 24 78 10 \
@@ -3033,8 +3050,12 @@ tui_deploy() {
         6 "sing-box + 凭据" ON 7 "Reality 回落站" ON 8 "生成配置" ON 9 "交付汇总" ON 3>&1 1>&2 2>&3)" || return 0
     local mods; mods="$(printf '%s' "$sel" | tr -d '"' | tr ' ' ',' | sed 's/^,//; s/,$//')"
     [[ -n $mods ]] || { tui_msg "未选择模块"; return 0; }
-    bash "$(tui_self)" --yes --modules "$mods"
-    tui_pause "所选模块执行完毕"
+    local mode=keep
+    tui_confirm "是否生成新配置并轮换凭据？
+选「是」= 新配置（旧客户端需重新导入）
+选「否」= 沿用旧配置（不改任何文件/凭据）" && mode=new
+    bash "$(tui_self)" --yes --modules "$mods" --config-mode "$mode"
+    tui_pause "所选模块执行完毕（模式：${mode}）"
 }
 
 run_tui() {
@@ -3042,7 +3063,8 @@ run_tui() {
     local src; src="$(tui_self)"
     while true; do
         local c
-        c="$("$b" --title "vps-init TUI" --menu "sing-box 开荒管理" 22 80 10 \
+        local _st; _st="$(systemctl is-active sing-box 2>/dev/null || echo unknown)"
+        c="$("$b" --title "vps-init TUI [sing-box: ${_st}]" --menu "sing-box 开荒管理" 22 80 10 \
             1 "状态概览" 2 "协议管理（5 种协议）" 3 "节点清单" \
             4 "订阅输出（4 类客户端）" 5 "TCP 调优" 6 "sing-box 保活" \
             7 "端口占用预检" 8 "部署 / 重跑模块" 9 "查看交付信息" 0 "退出" 3>&1 1>&2 2>&3)" || break
@@ -3053,7 +3075,7 @@ run_tui() {
             4) tui_sub;;
             5) tui_tcpfit;;
             6) tui_keepalive;;
-            7) tui_msg "$(bash "$src" --status --json 2>/dev/null | head -20)";;
+            7) tui_ports;;
             8) tui_deploy;;
             9) tui_msg "$( [[ -f /root/vps-init.info ]] && head -40 /root/vps-init.info || echo '尚无交付文件（未部署或未执行模块 9）')";;
             0) break;;
@@ -3137,7 +3159,9 @@ EOF
     # 只有「重跑且选了生成新配置」才强制忽略 --uuid 等固定值。
     # 首次部署时 config.json 还没生成，不属于「重新运行」，用户显式给的 UUID 应被尊重，
     # 否则会破坏既有的 --uuid 参数与旧版本部署习惯。
-    if should_force_regen; then force=1; fi
+    # --preserve-secrets：即使 --new-config 也只补「缺失」的凭据，不清空已有凭据。
+    # 用于 TUI 增删协议：新协议生成密码，已有协议客户端无需重新导入。
+    if should_force_regen && [[ ${PRESERVE_SECRETS:-0} -eq 0 ]]; then force=1; fi
     if [[ $force -eq 1 && -n ${CLI_SET[UUID]:-} ]]; then
         warn "--new-config 要求整套凭据全新，命令行 --uuid 本次被忽略（不复用固定值）"
     fi
