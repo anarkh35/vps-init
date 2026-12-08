@@ -594,19 +594,19 @@ echo
 echo "=========== T19 整机只做管理（MANAGE_ONLY） ==========="
 chk "MANAGE_ONLY 已进 STATE_KEYS（重跑沿用）" '1' \
     "$( [[ " ${STATE_KEYS[*]} " == *' MANAGE_ONLY '* ]] && echo 1 || echo 0 )"
-chk "MANAGE_ONLY_ALLOW 只放行模块 1/2/4" '1 1 0 1 0 0 0 0 0' "${MANAGE_ONLY_ALLOW[*]}"
+chk "MANAGE_ONLY_ALLOW 只放行模块 1/2/4/10" '1 1 0 1 0 0 0 0 0 1' "${MANAGE_ONLY_ALLOW[*]}"
 # 关键回归：必须在当前 shell 生效，绝不能改成 "$(apply_manage_only_modules)"（子 shell 会吞掉修改）
-MOD_ON=(1 1 1 1 1 1 1 1 1)
+MOD_ON=(1 1 1 1 1 1 1 1 1 1)
 apply_manage_only_modules
-chk "裁剪在当前 shell 生效（防子 shell 回归）" '1 1 0 1 0 0 0 0 0' "${MOD_ON[*]}"
+chk "裁剪在当前 shell 生效（防子 shell 回归）" '1 1 0 1 0 0 0 0 0 1' "${MOD_ON[*]}"
 chk "取消 6 个代理相关模块" '6' "$MANAGE_ONLY_DROPPED"
 apply_manage_only_modules
-chk "重复裁剪幂等" '1 1 0 1 0 0 0 0 0' "${MOD_ON[*]}"
+chk "重复裁剪幂等" '1 1 0 1 0 0 0 0 0 1' "${MOD_ON[*]}"
 chk "重复裁剪 dropped=0" '0' "$MANAGE_ONLY_DROPPED"
-MOD_ON=(1 0 0 1 0 0 0 0 0)
+MOD_ON=(1 0 0 1 0 0 0 0 0 0)
 apply_manage_only_modules
-chk "--modules 1,4 不被强加管理模块" '1 0 0 1 0 0 0 0 0' "${MOD_ON[*]}"
-MOD_ON=(1 1 1 1 1 1 1 1 1)
+chk "--modules 1,4 不被强加管理模块" '1 0 0 1 0 0 0 0 0 0' "${MOD_ON[*]}"
+MOD_ON=(1 1 1 1 1 1 1 1 1 1)
 chk "管理-only 收尾与状态视图函数已定义" '1' \
     "$( declare -F manage_only_finish >/dev/null && declare -F show_manage_status >/dev/null && echo 1 || echo 0 )"
 chk "MANAGE_ONLY=1 时两族 ssh-only 不再被拦" '0' \
@@ -1501,6 +1501,26 @@ chk "物理网卡不误判" '0' \
     "$( bash -c 'source "$1" >/dev/null 2>&1; iface_is_virtual eth0 && echo 1 || echo 0' _ "$SELF/../vps-init.sh" )"
 chk "CLI 提供 bind 地址覆盖" '4' \
     "$( grep -c -- '--bind-addr-v' "$SELF/../vps-init.sh" )"
+
+echo "=========== T50 Komari 探针 ==========="
+chk "探针模块已注册" '1' \
+    "$( grep -c '^m_probe()' "$SELF/../vps-init.sh" )"
+chk "探针安装传 --month-rotate" '1' \
+    "$( declare -f m_probe | grep -c -- '--month-rotate' )"
+chk "探针重置日支持手动指定" '2' \
+    "$( declare -f m_probe | grep -c 'PROBE_ROTATE_DAY' )"
+chk "--only probe 映射到模块 10" '10' \
+    "$( bash -c 'source "$1" >/dev/null 2>&1; ONLY_FEATURES=probe; apply_only_features; printf %s "$MODULES_ARG"' _ "$SELF/../vps-init.sh" )"
+chk "重置日 5 合法" '5' \
+    "$( bash -c 'source "$1" >/dev/null 2>&1; PROBE_ROTATE_DAY=5; printf %s "$PROBE_ROTATE_DAY"' _ "$SELF/../vps-init.sh" )"
+chk "重置日 0 被拒" '1' \
+    "$( bash -c 'source "$1" >/dev/null 2>&1; set +e; ( parse_cli_args --probe-rotate-day 0 ) >/dev/null 2>&1; [[ $? -ne 0 ]] && echo 1 || echo 0' _ "$SELF/../vps-init.sh" )"
+chk "重置日 32 被拒" '1' \
+    "$( bash -c 'source "$1" >/dev/null 2>&1; set +e; ( parse_cli_args --probe-rotate-day 32 ) >/dev/null 2>&1; [[ $? -ne 0 ]] && echo 1 || echo 0' _ "$SELF/../vps-init.sh" )"
+chk "探针已装检测" '2' \
+    "$( declare -f feature_done | grep -c 'komari-agent' )"
+chk "TUI 探针面板" '1' \
+    "$( declare -f tui_probe | grep -c '自动发现 Token' )"
 
 echo
 echo "================================================"

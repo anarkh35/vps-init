@@ -124,9 +124,10 @@ apply_only_features() {
             reality) out+="7,8,9,";;
             config) out+="8,";;
             summary|sub) out+="9,";;
+            probe) out+="10,";;
             keepalive) ONLY_KEEPALIVE=1;;
-            all) out+="1,2,3,4,5,6,7,8,9,";;
-            *) die "--only 不支持的功能: $tok（可用: base,ssh,firewall,fail2ban,tcpfit,singbox,reality,config,summary,sub,keepalive,all）";;
+            all) out+="1,2,3,4,5,6,7,8,9,10,";;
+            *) die "--only 不支持的功能: $tok（可用: base,ssh,firewall,fail2ban,tcpfit,singbox,reality,config,summary,sub,keepalive,probe,all）";;
         esac
     done
     out="${out%,}"
@@ -227,6 +228,11 @@ feature_done() { # <tcpfit|keepalive>
             return 1;;
         keepalive)
             [[ -f /etc/systemd/system/sing-box.service.d/20-keepalive.conf ]] && return 0
+            return 1;;
+        probe)
+            systemctl list-unit-files komari-agent.service >/dev/null 2>&1 \
+                && systemctl list-unit-files komari-agent.service 2>/dev/null | grep -q '^komari-agent.service' && return 0
+            [[ -x /opt/komari-agent/komari-agent ]] && return 0
             return 1;;
     esac
     return 1
@@ -533,6 +539,9 @@ init_defaults() {
     PRESERVE_SECRETS="${PRESERVE_SECRETS:-0}"
     BIND_ADDR_V4="${BIND_ADDR_V4:-}"
     BIND_ADDR_V6="${BIND_ADDR_V6:-}"
+    PROBE_ENDPOINT="${PROBE_ENDPOINT:-}"
+    PROBE_TOKEN="${PROBE_TOKEN:-}"
+    PROBE_ROTATE_DAY="${PROBE_ROTATE_DAY:-1}"
 
     # §3 下载行为
     FETCH_RETRIES="${FETCH_RETRIES:-3}"        # 单个 URL 的最大尝试次数
@@ -1626,6 +1635,11 @@ parse_cli_args() {
             --preserve-secrets) PRESERVE_SECRETS=1; shift;;
             --bind-addr-v4) need_val "$@"; BIND_ADDR_V4="$2"; shift 2;;
             --bind-addr-v6) need_val "$@"; BIND_ADDR_V6="$2"; shift 2;;
+            --probe-endpoint) need_val "$@"; PROBE_ENDPOINT="$2"; shift 2;;
+            --probe-token) need_val "$@"; PROBE_TOKEN="$2"; shift 2;;
+            --probe-rotate-day) need_val "$@"
+                [[ $2 =~ ^([1-9]|[12][0-9]|3[01])$ ]] || die "--probe-rotate-day 必须是 1-31（收到: $2）"
+                PROBE_ROTATE_DAY="$2"; shift 2;;
             --node-add) need_val "$@"; NODE_OP="add"; NODE_PROTO="$2"; shift 2;;
             --node-del) need_val "$@"; NODE_OP="del"; NODE_PROTO="$2"; shift 2;;
             --protocols) need_val "$@"; PROTOCOLS="${2// /}"; shift 2;;
@@ -1689,7 +1703,7 @@ STATE_KEYS=(SSH_PORT TZ_NAME VLESS_PORT HY2_PORT ANYTLS_PORT SS_PORT TUIC_PORT F
     REALITY_SNI REALITY_DEST REALITY_DEST_PORT CERT_CN \
     UUID REALITY_PRIV REALITY_PUB SHORT_ID HY2_PW OBFS_PW CERT_HASH CERT_SHA256 NODE_NAME SB_STATE_AHEAD \
     TCPFIT_APPLIED KEEPALIVE SUB_CLIENTS SUB_ITEMS PROTOCOLS ANYTLS_PW SS_PW TUIC_UUID TUIC_PW \
-    BIND_ADDR_V4 BIND_ADDR_V6)
+    BIND_ADDR_V4 BIND_ADDR_V6 PROBE_ENDPOINT PROBE_TOKEN PROBE_ROTATE_DAY)
 
 # 节点凭据清单：选择「生成新配置」且执行模块 6 时全部重新生成，让旧客户端配置与分享链接作废。
 # 与 STATE_KEYS 分开——前者是「需要持久化」的清单，这里是「生成新配置时必须轮换」的清单。
@@ -2210,15 +2224,16 @@ MOD_NAMES=(
     "Reality 回落站（Caddy + 证书）"
     "生成 sing-box 配置并启动"
     "交付汇总（参数/链接/存档）"
+    "探针（Komari Agent）"
 )
-MOD_FUNCS=(m_base m_ssh m_firewall m_fail2ban m_tcp m_singbox m_reality m_genconfig m_summary)
-MOD_ON=(1 1 1 1 1 1 1 1 1)
+MOD_FUNCS=(m_base m_ssh m_firewall m_fail2ban m_tcp m_singbox m_reality m_genconfig m_summary m_probe)
+MOD_ON=(1 1 1 1 1 1 1 1 1 1)
 # 「只做管理、不跑代理」时允许执行的模块（1 = 允许）：
 #   模块 1 系统基线 / 2 SSH 加固 / 4 fail2ban 属于管理通道，保留；
 #   模块 3 防火墙（含代理端口放行、跳跃 DNAT、INPUT DROP）/ 5 tcpfit /
 #   6 sing-box 安装与凭据 / 7 Reality 回落站 / 8 生成配置 / 9 交付汇总
 #   （内含明文凭据）全部不下发 —— 用户选「不开启端口转发映射」时就是要这些彻底取消。
-MANAGE_ONLY_ALLOW=(1 1 0 1 0 0 0 0 0)
+MANAGE_ONLY_ALLOW=(1 1 0 1 0 0 0 0 0 1)
 MANAGE_ONLY_DROPPED=0
 # 注意：绝不能用 "$(apply_manage_only_modules)" 取值 —— 命令替换会开子 shell，
 # 对 MOD_ON 的修改传不回主流程，结果是「日志说取消了 6 个模块、实际 9 个照跑」。
@@ -3004,6 +3019,17 @@ tui_protocols() {
     tui_pause "协议已更新：${sel}"
 }
 
+tui_probe() {
+    local b; b="$(tui_bin)" || return 1
+    local ep tk day
+    ep="$("$b" --title "Komari 探针" --inputbox "面板地址" 10 70 "${PROBE_ENDPOINT:-}" 3>&1 1>&2 2>&3)" || return 0
+    tk="$("$b" --title "Komari 探针" --inputbox "自动发现 Token" 10 70 "${PROBE_TOKEN:-}" 3>&1 1>&2 2>&3)" || return 0
+    day="$("$b" --title "Komari 探针" --inputbox "流量重置日（每月几号，1-31）" 10 70 "${PROBE_ROTATE_DAY:-1}" 3>&1 1>&2 2>&3)" || return 0
+    [[ -n $ep && -n $tk ]] || { tui_msg "地址和 Token 不能为空"; return 0; }
+    bash "$(tui_self)" --yes --only probe --probe-endpoint "$ep" --probe-token "$tk" --probe-rotate-day "$day"
+    tui_pause "探针安装结束；状态：$(systemctl is-active komari-agent 2>/dev/null || echo unknown)"
+}
+
 tui_nodes() { tui_msg "$(bash "$(tui_self)" --node-list 2>&1)"; }
 
 tui_sub() {
@@ -3054,7 +3080,8 @@ tui_deploy() {
     local b; b="$(tui_bin)" || return 1
     local sel; sel="$("$b" --title "部署 / 重跑" --checklist "选择要执行的模块" 24 78 10 \
         1 "系统基线" ON 2 "SSH 加固" ON 3 "防火墙" ON 4 "fail2ban" ON 5 "TCP 调优" ON \
-        6 "sing-box + 凭据" ON 7 "Reality 回落站" ON 8 "生成配置" ON 9 "交付汇总" ON 3>&1 1>&2 2>&3)" || return 0
+        6 "sing-box + 凭据" ON 7 "Reality 回落站" ON 8 "生成配置" ON 9 "交付汇总" ON \
+        10 "Komari 探针" ON 3>&1 1>&2 2>&3)" || return 0
     local mods; mods="$(printf '%s' "$sel" | tr -d '"' | tr ' ' ',' | sed 's/^,//; s/,$//')"
     [[ -n $mods ]] || { tui_msg "未选择模块"; return 0; }
     local mode=keep
@@ -3074,7 +3101,8 @@ run_tui() {
         c="$("$b" --title "vps-init TUI [sing-box: ${_st}]" --menu "sing-box 开荒管理" 22 80 10 \
             1 "状态概览" 2 "协议管理（5 种协议）" 3 "节点清单" \
             4 "订阅输出（4 类客户端）" 5 "TCP 调优" 6 "sing-box 保活" \
-            7 "端口占用预检" 8 "部署 / 重跑模块" 9 "查看交付信息" 0 "退出" 3>&1 1>&2 2>&3)" || break
+            7 "端口占用预检" 8 "部署 / 重跑模块" 9 "查看交付信息" \
+            10 "探针（Komari）" 0 "退出" 3>&1 1>&2 2>&3)" || break
         case "$c" in
             1) tui_msg "$(bash "$src" --status 2>&1)";;
             2) tui_protocols;;
@@ -3085,6 +3113,7 @@ run_tui() {
             7) tui_ports;;
             8) tui_deploy;;
             9) tui_msg "$( [[ -f /root/vps-init.info ]] && head -40 /root/vps-init.info || echo '尚无交付文件（未部署或未执行模块 9）')";;
+            10) tui_probe;;
             0) break;;
         esac
     done
@@ -5215,6 +5244,45 @@ manage_only_finish() {
         done
     fi
     return 0
+}
+
+m_probe() {
+    info "==> [10] Komari 探针 Agent"
+    local ep="${PROBE_ENDPOINT:-}" tk="${PROBE_TOKEN:-}" day="${PROBE_ROTATE_DAY:-1}"
+    # 交互补全：只做 --yes 以外的真实终端；--yes 缺参数则明确跳过，不静默装错
+    if [[ -z $ep || -z $tk ]] && [[ -z ${ASSUME_YES:-} ]] && stdin_is_tty; then
+        ep="$(ask "Komari 面板地址（如 https://tz.example.com）" "$ep")"
+        tk="$(ask "自动发现 Token" "$tk")"
+        day="$(ask "流量重置日（每月几号，1-31）" "$day")"
+    fi
+    if [[ -z $ep || -z $tk ]]; then
+        warn "未配置探针：跳过（--probe-endpoint URL --probe-token TOKEN --probe-rotate-day N）"
+        return 0
+    fi
+    [[ $day =~ ^([1-9]|[12][0-9]|3[01])$ ]] || die "探针重置日必须是 1-31（收到: ${day}）"
+    if ! decide_done probe "Komari 探针 Agent"; then
+        ok "Komari Agent 已安装，跳过（强制重装加 --rerun-done）"
+        return 0
+    fi
+    local installer="${CACHE_DIR}/komari-install.sh" log="${CACHE_DIR}/komari-install.log"
+    fetch_file "$installer" "https://raw.githubusercontent.com/komari-monitor/komari-agent/refs/heads/main/install.sh" \
+        || { warn "Komari 安装脚本下载失败，已跳过"; return 0; }
+    if [[ $(head -n1 "$installer" 2>/dev/null) != '#!'* ]] || ! bash -n "$installer" 2>/dev/null; then
+        warn "Komari 安装脚本形态异常（非 shell 或语法错误），已跳过"
+        return 0
+    fi
+    info "安装 Komari Agent（面板 ${ep}，重置日 ${day} 号）"
+    ( umask 077
+      if bash "$installer" -e "$ep" --auto-discovery "$tk" --month-rotate "$day" >"$log" 2>&1; then exit 0; else exit 1; fi
+    ) || { tail -n 20 "$log" >&2; warn "Komari Agent 安装失败（日志 ${log}，含 Token，权限 600）"; return 0; }
+    systemctl enable --now komari-agent >/dev/null 2>&1 || true
+    if systemctl is-active --quiet komari-agent 2>/dev/null; then
+        ok "Komari Agent 已安装并运行（重置日 ${day} 号；面板 ${ep}）"
+    else
+        warn "Komari Agent 已安装但服务未 active：journalctl -u komari-agent -n 50 --no-pager"
+    fi
+    PROBE_ENDPOINT="$ep"; PROBE_TOKEN="$tk"; PROBE_ROTATE_DAY="$day"
+    save_state
 }
 
 m_summary() {
@@ -7600,7 +7668,7 @@ main() {
         for i in "${_sel[@]}"; do
             i="${i// /}"
             [[ -z $i ]] && continue
-            if [[ $i =~ ^[1-9]$ ]]; then
+            if [[ $i =~ ^([1-9]|10)$ ]]; then
                 MOD_ON[$((i-1))]=1
                 _sel_ok=$((_sel_ok+1))
             else
