@@ -1522,6 +1522,20 @@ chk "--yes 默认 keep 不覆盖配置" 'keep' \
 chk "--config-mode new 明确生效" 'new' \
     "$( RERUN_MODE=new; ASSUME_YES=1; STATE_FILE=/nonexistent; SB_CONF=/nonexistent; choose_rerun_mode >/dev/null 2>&1; printf %s "$RERUN_MODE" )"
 
+echo "=========== T54 TUI NAT/域名 ==========="
+chk "--nat-wizard-only 入口" '1' \
+    "$( grep -c -- '--nat-wizard-only) NAT_ONLY=1' "$SELF/../vps-init.sh" )"
+chk "NAT_ONLY 只跑向导并退出" '1' \
+    "$( declare -f main | grep -c 'NAT 端口配置已保存' )"
+chk "TUI NAT 向导面板" '1' \
+    "$( declare -f tui_nat | grep -c 'nat-wizard-only' )"
+chk "TUI 域名设置 v4/v6" '4' \
+    "$( declare -f tui_domain | grep -c 'CLIENT_DOMAIN_V[46]' )"
+chk "域名输入做格式校验" '2' \
+    "$( declare -f tui_domain | grep -c 'is_hostname' )"
+chk "菜单含 NAT/域名" '1' \
+    "$( declare -f run_tui | grep -c 'NAT 端口向导' )"
+
 echo
 echo "================================================"
 printf '通过 %d 项，失败 %d 项\n' "$pass" "$fail"

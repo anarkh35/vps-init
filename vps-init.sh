@@ -534,6 +534,7 @@ init_defaults() {
     NODE_LIST="${NODE_LIST:-0}"
     ONLY_KEEPALIVE="${ONLY_KEEPALIVE:-0}"
     TUI="${TUI:-0}"
+    NAT_ONLY="${NAT_ONLY:-0}"
     PRESERVE_SECRETS="${PRESERVE_SECRETS:-0}"
     BIND_ADDR_V4="${BIND_ADDR_V4:-}"
     BIND_ADDR_V6="${BIND_ADDR_V6:-}"
@@ -907,6 +908,7 @@ usage() {
   --print-config        仅渲染服务端 sing-box 配置到 stdout
   --print-outbounds     仅渲染客户端 outbounds 到 stdout（可配 --ips，或 IP=1.2.3.4 环境变量）
   --tui                 打开终端图形面板（whiptail/dialog；零常驻、零端口）
+  --nat-wizard-only     只运行 NAT 分族端口向导并保存，不执行任何模块
   --preserve-secrets    与 --new-config 搭配：只补缺失凭据，不清空已有凭据（增删协议用）
   --bind-addr-v4 ADDR   多网卡/NAT：显式指定服务端 bind 的本机 v4 地址（默认按默认路由推断）
   --bind-addr-v6 ADDR   同上，v6（多网卡或策略路由时必须显式给，避免选错落地地址）
@@ -1630,6 +1632,7 @@ parse_cli_args() {
             --only) need_val "$@"; ONLY_FEATURES="$2"; shift 2;;
             --node-list) NODE_LIST=1; shift;;
             --tui) TUI=1; shift;;
+            --nat-wizard-only) NAT_ONLY=1; shift;;
             --preserve-secrets) PRESERVE_SECRETS=1; shift;;
             --bind-addr-v4) need_val "$@"; BIND_ADDR_V4="$2"; shift 2;;
             --bind-addr-v6) need_val "$@"; BIND_ADDR_V6="$2"; shift 2;;
@@ -3044,6 +3047,27 @@ tui_protocols() {
     fi
 }
 
+tui_nat() {
+    bash "$(tui_self)" --nat-wizard-only
+    tui_pause "NAT 端口向导结束"
+}
+
+tui_domain() {
+    local b; b="$(tui_bin)" || return 1
+    local v4 v6
+    v4="$("$b" --title "客户端域名" --inputbox "v4 节点使用的域名（留空=用服务器 IP）" 10 74 "${CLIENT_DOMAIN_V4:-}" 3>&1 1>&2 2>&3)" || return 0
+    v6="$("$b" --title "客户端域名" --inputbox "v6 节点使用的域名（留空=用服务器 IP）" 10 74 "${CLIENT_DOMAIN_V6:-}" 3>&1 1>&2 2>&3)" || return 0
+    [[ -z $v4 ]] || is_hostname "$v4" || { tui_msg "v4 域名格式不合法：$v4"; return 0; }
+    [[ -z $v6 ]] || is_hostname "$v6" || { tui_msg "v6 域名格式不合法：$v6"; return 0; }
+    CLIENT_DOMAIN_V4="$v4"; CLIENT_DOMAIN_V6="$v6"
+    save_state
+    tui_msg "已保存：
+v4: ${v4:-（用 IP）}
+v6: ${v6:-（用 IP）}
+
+重跑模块 8/9 后生效。"
+}
+
 tui_doctor() {
     local o; o="$(bash "$(tui_self)" --doctor 2>&1 | tail -60)"
     tui_msg "${o:-doctor 无输出}"
@@ -3122,11 +3146,12 @@ run_tui() {
     while true; do
         local c
         local _st; _st="$(systemctl is-active sing-box 2>/dev/null || echo unknown)"
-        c="$("$b" --title "vps-init TUI [sing-box: ${_st}]" --menu "sing-box 开荒管理" 22 80 10 \
+        c="$("$b" --title "vps-init TUI [sing-box: ${_st}]" --menu "sing-box 开荒管理" 24 82 13 \
             1 "状态概览" 2 "协议管理（5 种协议）" 3 "节点清单" \
             4 "TCP 调优" 5 "sing-box 保活" 6 "端口占用预检" \
             7 "部署 / 重跑模块" 8 "查看交付信息" 9 "探针（Komari）" \
-            10 "诊断（doctor）" 11 "sing-box 日志" 0 "退出" 3>&1 1>&2 2>&3)" || break
+            10 "诊断（doctor）" 11 "sing-box 日志" \
+            12 "NAT 端口向导" 13 "客户端域名（v4/v6）" 0 "退出" 3>&1 1>&2 2>&3)" || break
         case "$c" in
             1) tui_msg "$(bash "$src" --status 2>&1)";;
             2) tui_protocols;;
@@ -3139,6 +3164,8 @@ run_tui() {
             9) tui_probe;;
             10) tui_doctor;;
             11) tui_logs;;
+            12) tui_nat;;
+            13) tui_domain;;
             0) break;;
         esac
     done
@@ -7450,6 +7477,17 @@ main() {
 
     load_state
     validate_protocols
+    if [[ ${NAT_ONLY:-0} -eq 1 ]]; then
+        [[ $EUID -eq 0 ]] || die "NAT 向导需要 root"
+        preflight
+        load_state
+        interactive_nat_wizard
+        apply_nat_adaptation
+        save_state
+        ok "NAT 端口配置已保存（未执行任何模块）"
+        exit 0
+    fi
+
     if [[ ${NODE_LIST:-0} -eq 1 ]]; then
         parse_nat_map "$NAT_MAP"; parse_nat_map6 "$NAT_V6_MAP"; detect_nat
         show_node_list
