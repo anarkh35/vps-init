@@ -2939,6 +2939,26 @@ install_keepalive_if_needed() {
             mode=off
         fi
     fi
+    # 显式 off：不仅改状态，还要把已装的 drop-in / 看门狗单元删掉；
+    # 只改状态会让 Restart=always 继续生效，用户以为关掉了、实际还在自动拉起。
+    if [[ $mode == off && ${KEEPALIVE:-} == off ]]; then
+        local _changed=0
+        if systemctl list-unit-files vps-init-keepalive.timer >/dev/null 2>&1 \
+           && systemctl list-unit-files vps-init-keepalive.timer 2>/dev/null | grep -q '^vps-init-keepalive.timer'; then
+            systemctl disable --now vps-init-keepalive.timer >/dev/null 2>&1 || true
+            _changed=1
+        fi
+        [[ -f /etc/systemd/system/sing-box.service.d/20-keepalive.conf ]] && { rm -f /etc/systemd/system/sing-box.service.d/20-keepalive.conf; _changed=1; }
+        [[ -f /etc/systemd/system/vps-init-keepalive.service ]] && { rm -f /etc/systemd/system/vps-init-keepalive.service; _changed=1; }
+        [[ -f /etc/systemd/system/vps-init-keepalive.timer ]] && { rm -f /etc/systemd/system/vps-init-keepalive.timer; _changed=1; }
+        (( _changed == 1 )) && systemctl daemon-reload >/dev/null 2>&1 || true
+        if (( _changed == 1 )); then
+            ok "sing-box 保活已关闭：drop-in 与看门狗已移除（Restart 对当前进程下次重启生效）"
+        else
+            ok "sing-box 保活本就未启用（KEEPALIVE=off）"
+        fi
+        return 0
+    fi
     if [[ $mode != on ]]; then
         ok "sing-box 保活未启用（KEEPALIVE=${mode}）"
         return 0

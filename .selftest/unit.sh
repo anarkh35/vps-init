@@ -1494,6 +1494,16 @@ chk "探针已装检测" '2' \
 chk "TUI 探针面板" '1' \
     "$( declare -f tui_probe | grep -c '自动发现 Token' )"
 
+echo "=========== T52 保活关闭清理 ==========="
+chk "off 会停用看门狗 timer" '1' \
+    "$( declare -f install_keepalive_if_needed | grep -c 'disable --now vps-init-keepalive.timer' )"
+chk "off 会删 drop-in" '1' \
+    "$( declare -f install_keepalive_if_needed | grep -c 'rm -f /etc/systemd/system/sing-box.service.d/20-keepalive.conf' )"
+chk "off 会删看门狗单元" '1' \
+    "$( declare -f install_keepalive_if_needed | grep -c 'rm -f /etc/systemd/system/vps-init-keepalive.service' )"
+chk "off 后 daemon-reload" '2' \
+    "$( declare -f install_keepalive_if_needed | grep -c 'daemon-reload' )"
+
 echo
 echo "================================================"
 printf '通过 %d 项，失败 %d 项\n' "$pass" "$fail"
