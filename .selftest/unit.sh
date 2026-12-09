@@ -1302,24 +1302,6 @@ chk "已跑过检测：--rerun-done 强制重跑" '0' \
 chk "已跑过检测：--skip-done 跳过" '1' \
     "$( bash -c 'source "$1" >/dev/null 2>&1; set +e; TCPFIT_APPLIED=1; SKIP_DONE=1; decide_done tcpfit x; echo $?' _ "$SELF/../vps-init.sh" )"
 
-echo "=========== T38 多客户端订阅 ==========="
-chk "订阅支持四类主流客户端" '9' \
-    "$( declare -f normalize_sub_clients | grep -cE 'sing-box|clash|v2rayn|shadowrocket' )"
-chk "mihomo 归一化为 clash" 'clash' \
-    "$( bash -c 'source "$1" >/dev/null 2>&1; SUB_CLIENTS=mihomo; normalize_sub_clients; printf %s "$SUB_CLIENTS"' _ "$SELF/../vps-init.sh" )"
-chk "v2rayN 输出 base64 订阅" '1' \
-    "$( declare -f write_subscriptions | grep -c 'base64 -w0' )"
-chk "Clash 输出 reality-opts 与 hysteria2" '2' \
-    "$( declare -f write_subscriptions | grep -c 'reality-opts\|type: hysteria2' )"
-chk "小火箭输出明文 URI" '1' \
-    "$( declare -f write_subscriptions | grep -c 'shadowrocket.txt' )"
-chk "订阅目录权限收紧" '1' \
-    "$( declare -f write_subscriptions | grep -c 'chmod -R go-rwx' )"
-chk "交付汇总调用订阅输出" '1' \
-    "$( declare -f m_summary | grep -c 'write_subscriptions' )"
-chk "--no-sub 关闭订阅" '1' \
-    "$( grep -c -- '--no-sub) SUB_CLIENTS=""; CLI_SET\[SUB_CLIENTS\]=1' "$SELF/../vps-init.sh" )"
-
 echo "=========== T39 协议选择 ==========="
 chk "只选 vless 时 hy2 节点被过滤" '1' \
     "$( bash -c 'source "$1" >/dev/null 2>&1; PROTOCOLS=vless; NAT_ACTIVE=1; NAT_V4_SERVICES=hy2; set +e; nat_ip_needs 1.2.3.4 hy2; echo $?' _ "$SELF/../vps-init.sh" )"
@@ -1345,8 +1327,6 @@ chk "向导在 NAT 向导之前调用" '1' \
     "$( declare -f main | grep -c 'interactive_feature_wizard' )"
 chk "协议可选 vless/hy2" '5' \
     "$( declare -f interactive_feature_wizard | grep -cE 'vless|hy2' )"
-chk "订阅可选四类客户端" '11' \
-    "$( declare -f interactive_feature_wizard | grep -c 'sing-box\|clash\|v2rayn\|shadowrocket' )"
 chk "tcpfit 可选一键调优" '1' \
     "$( declare -f interactive_feature_wizard | grep -c 'TCPFIT_APPLY=oneclick' )"
 chk "保活按机器推荐" '1' \
@@ -1383,8 +1363,6 @@ chk "AnyTLS 接入防火墙" '2' \
     "$( declare -f m_firewall | grep -c 'ANYTLS_PORT' )"
 chk "AnyTLS 接入 NAT 端口清单" '1' \
     "$( declare -f apply_nat_adaptation | grep -c 'ANYTLS_PORT' )"
-chk "AnyTLS 接入订阅" '1' \
-    "$( declare -f write_subscriptions | grep -c 'type: anytls' )"
 chk "向导可选 AnyTLS" '3' \
     "$( declare -f interactive_feature_wizard | grep -cF 'anytls' )"
 chk "AnyTLS 凭据轮换" '1' \
@@ -1425,8 +1403,6 @@ chk "SS2022 方法为 2022-blake3-aes-128-gcm" '1' \
     "$( grep -c '2022-blake3-aes-128-gcm' "$SELF/../vps-init.sh" )"
 chk "SS2022 接入防火墙" '5' \
     "$( declare -f m_firewall | grep -c 'SS_PORT' )"
-chk "SS2022 接入订阅（Clash type ss）" '1' \
-    "$( declare -f write_subscriptions | grep -c 'type: ss' )"
 chk "向导可选 SS2022" '1' \
     "$( declare -f interactive_feature_wizard | grep -cF '4 | ss' )"
 chk "节点增删支持 ss" '1' \
@@ -1445,8 +1421,6 @@ chk "TUIC 链接格式" '1' \
     "$( declare -f tuic_link_for | grep -c 'tuic://' )"
 chk "TUIC 接入防火墙（UDP）" '1' \
     "$( declare -f m_firewall | grep -c 'dport \"\$TUIC_PORT\"' )"
-chk "TUIC 接入订阅（Clash type tuic）" '1' \
-    "$( declare -f write_subscriptions | grep -c 'type: tuic' )"
 chk "向导可选 TUIC" '1' \
     "$( declare -f interactive_feature_wizard | grep -cF '5 | tuic' )"
 chk "节点增删支持 tuic" '2' \
@@ -1461,8 +1435,6 @@ chk "TUI 主循环存在" '1' \
     "$( grep -c '^run_tui()' "$SELF/../vps-init.sh" )"
 chk "TUI 协议面板" '1' \
     "$( declare -f tui_protocols | grep -c 'checklist' )"
-chk "TUI 订阅面板" '1' \
-    "$( declare -f tui_sub | grep -c 'checklist' )"
 chk "TUI tcpfit 面板" '2' \
     "$( declare -f tui_tcpfit | grep -c '一键调优' )"
 chk "TUI 保活面板" '1' \

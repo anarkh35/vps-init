@@ -519,7 +519,7 @@ init_defaults() {
     ROTATE_SECRETS="${ROTATE_SECRETS:-0}"
     UNINSTALL="${UNINSTALL:-0}"
     PURGE_STATE="${PURGE_STATE:-0}"
-    # 本轮新增：协议选择 / 端口预检 / tcpfit 自动调优 / 保活 / 订阅输出 / 选择性执行
+    # 本轮新增：协议选择 / 端口预检 / tcpfit 自动调优 / 保活 / 选择性执行
     PROTOCOLS="${PROTOCOLS:-vless,hy2}"
     PORT_CHECK="${PORT_CHECK:-1}"
     ALLOW_PORT_CONFLICT="${ALLOW_PORT_CONFLICT:-0}"
@@ -528,8 +528,6 @@ init_defaults() {
     TCPFIT_APPLIED="${TCPFIT_APPLIED:-0}"
     KEEPALIVE="${KEEPALIVE:-auto}"         # auto/on/off
     PROTOCOLS="${PROTOCOLS:-vless,hy2}"
-    SUB_CLIENTS="${SUB_CLIENTS:-sing-box}"
-    SUB_ITEMS="${SUB_ITEMS:-links,outbounds}"
     ONLY_FEATURES="${ONLY_FEATURES:-}"
     SKIP_DONE="${SKIP_DONE:-0}"
     RERUN_DONE="${RERUN_DONE:-0}"
@@ -1643,9 +1641,6 @@ parse_cli_args() {
             --node-add) need_val "$@"; NODE_OP="add"; NODE_PROTO="$2"; shift 2;;
             --node-del) need_val "$@"; NODE_OP="del"; NODE_PROTO="$2"; shift 2;;
             --protocols) need_val "$@"; PROTOCOLS="${2// /}"; shift 2;;
-            --sub-clients) need_val "$@"; SUB_CLIENTS="${2// /}"; shift 2;;
-            --sub-items) need_val "$@"; SUB_ITEMS="${2// /}"; shift 2;;
-            --no-sub) SUB_CLIENTS=""; CLI_SET[SUB_CLIENTS]=1; shift;;
             --skip-done) SKIP_DONE=1; shift;;
             --rerun-done) RERUN_DONE=1; shift;;
             --purge-state) PURGE_STATE=1; shift;;
@@ -1702,7 +1697,7 @@ STATE_KEYS=(SSH_PORT TZ_NAME VLESS_PORT HY2_PORT ANYTLS_PORT SS_PORT TUIC_PORT F
     CLIENT_DOMAIN CLIENT_DOMAIN_V4 CLIENT_DOMAIN_V6 CLIENT_DOMAIN_FORCE_IP ACME_CA ACME_EMAIL WEB_PAGE \
     REALITY_SNI REALITY_DEST REALITY_DEST_PORT CERT_CN \
     UUID REALITY_PRIV REALITY_PUB SHORT_ID HY2_PW OBFS_PW CERT_HASH CERT_SHA256 NODE_NAME SB_STATE_AHEAD \
-    TCPFIT_APPLIED KEEPALIVE SUB_CLIENTS SUB_ITEMS PROTOCOLS ANYTLS_PW SS_PW TUIC_UUID TUIC_PW \
+    TCPFIT_APPLIED KEEPALIVE PROTOCOLS ANYTLS_PW SS_PW TUIC_UUID TUIC_PW \
     BIND_ADDR_V4 BIND_ADDR_V6 PROBE_ENDPOINT PROBE_TOKEN PROBE_ROTATE_DAY)
 
 # 节点凭据清单：选择「生成新配置」且执行模块 6 时全部重新生成，让旧客户端配置与分享链接作废。
@@ -3032,17 +3027,6 @@ tui_probe() {
 
 tui_nodes() { tui_msg "$(bash "$(tui_self)" --node-list 2>&1)"; }
 
-tui_sub() {
-    local b; b="$(tui_bin)" || return 1
-    local sel; sel="$("$b" --title "订阅输出" --checklist "选择客户端（空格勾选）" 18 70 6 \
-        sing-box "sing-box outbounds" ON clash "Clash / mihomo" ON \
-        v2rayn "v2rayN（base64）" ON shadowrocket "Shadowrocket" ON 3>&1 1>&2 2>&3)" || return 0
-    sel="${sel//\"/}"; sel="${sel// /,}"; sel="${sel#,}"; sel="${sel%,}"
-    [[ -n $sel ]] || { tui_msg "未选择客户端"; return 0; }
-    bash "$(tui_self)" --yes --only summary --sub-clients "$sel"
-    tui_pause "订阅已生成：/root/vps-init.sub/"
-}
-
 tui_tcpfit() {
     local b; b="$(tui_bin)" || return 1
     local c; c="$("$b" --title "TCP 调优" --menu "选择操作" 16 70 6 \
@@ -3100,20 +3084,18 @@ run_tui() {
         local _st; _st="$(systemctl is-active sing-box 2>/dev/null || echo unknown)"
         c="$("$b" --title "vps-init TUI [sing-box: ${_st}]" --menu "sing-box 开荒管理" 22 80 10 \
             1 "状态概览" 2 "协议管理（5 种协议）" 3 "节点清单" \
-            4 "订阅输出（4 类客户端）" 5 "TCP 调优" 6 "sing-box 保活" \
-            7 "端口占用预检" 8 "部署 / 重跑模块" 9 "查看交付信息" \
-            10 "探针（Komari）" 0 "退出" 3>&1 1>&2 2>&3)" || break
+            4 "TCP 调优" 5 "sing-box 保活" 6 "端口占用预检" \
+            7 "部署 / 重跑模块" 8 "查看交付信息" 9 "探针（Komari）" 0 "退出" 3>&1 1>&2 2>&3)" || break
         case "$c" in
             1) tui_msg "$(bash "$src" --status 2>&1)";;
             2) tui_protocols;;
             3) tui_nodes;;
-            4) tui_sub;;
-            5) tui_tcpfit;;
-            6) tui_keepalive;;
-            7) tui_ports;;
-            8) tui_deploy;;
-            9) tui_msg "$( [[ -f /root/vps-init.info ]] && head -40 /root/vps-init.info || echo '尚无交付文件（未部署或未执行模块 9）')";;
-            10) tui_probe;;
+            4) tui_tcpfit;;
+            5) tui_keepalive;;
+            6) tui_ports;;
+            7) tui_deploy;;
+            8) tui_msg "$( [[ -f /root/vps-init.info ]] && head -40 /root/vps-init.info || echo '尚无交付文件（未部署或未执行模块 9）')";;
+            9) tui_probe;;
             0) break;;
         esac
     done
@@ -3839,7 +3821,7 @@ split_ip_list() { # <列表字符串>
         x="${x//[\[\]]/}"
         [[ -n $x ]] || continue
         # 只接受地址字面量：手滑写成 --ips 1.2.3.4:443 或域名时，
-        # 会被原样写进节点 server 与订阅链接，生成必然连不通的配置。
+        # 会被原样写进节点 server 与分享链接，生成必然连不通的配置。
         if is_ipv4_addr "$x" || is_ipv6_addr "$x"; then
             SPLIT_IPS+=("$x")
         else
@@ -4337,12 +4319,12 @@ nat_join_port_specs() { # <spec...>
     done
     printf '%s' "$out"
 }
-# 交互式功能向导：协议 / 订阅 / tcpfit / 保活 / 端口预检。
+# 交互式功能向导：协议 / tcpfit / 保活 / 端口预检。
 # 只在「真实终端 + 未 --yes + 未 --modules」时进入，且先问一句总开关，避免打断默认一路回车。
 interactive_feature_wizard() {
     [[ -z ${ASSUME_YES:-} && -z ${MODULES_ARG:-} ]] || return 0
     stdin_is_tty || return 0
-    ask_yn "是否自定义协议 / 订阅 / 调优 / 保活设置？" n || return 0
+    ask_yn "是否自定义协议 / 调优 / 保活设置？" n || return 0
     hr
     # 1) 协议
     local p; p="$(ask "启用协议：1=vless  2=hy2  3=anytls  4=ss  5=tuic（逗号分隔）" "1,2")"
@@ -4358,23 +4340,6 @@ interactive_feature_wizard() {
         esac
     done
     [[ -n $_p ]] && PROTOCOLS="$_p"
-    # 2) 订阅客户端
-    local c; c="$(ask "订阅客户端：1=sing-box 2=Clash 3=v2rayN 4=小火箭 0=不输出（逗号分隔）" "1")"
-    local _c="" _x
-    for _x in ${c//,/ }; do
-        case "$_x" in
-            1|sing-box) _c+="${_c:+,}sing-box";;
-            2|clash)    _c+="${_c:+,}clash";;
-            3|v2rayn)   _c+="${_c:+,}v2rayn";;
-            4|rocket|shadowrocket) _c+="${_c:+,}shadowrocket";;
-            0|none)     _c="";;
-            *) warn "忽略未知订阅客户端: $_x";;
-        esac
-    done
-    SUB_CLIENTS="$_c"
-    if [[ -n $SUB_CLIENTS ]]; then
-        SUB_ITEMS="$(ask "订阅内容：links / outbounds / qr（逗号分隔）" "links,outbounds")"
-    fi
     # 3) tcpfit
     local t; t="$(ask "tcpfit：1=基础调优 2=一键调优(约10分钟) 3=跳过" "1")"
     case "$t" in
@@ -5531,7 +5496,6 @@ m_summary() {
     fi
     chmod 600 "$client_file" 2>/dev/null || true
     ok "客户端 outbounds 已单独保存到 ${client_file}"
-    write_subscriptions
 
     if command -v qrencode >/dev/null && [[ -z $ASSUME_YES ]]; then
         local i
@@ -5605,131 +5569,6 @@ hy2_link_for() { # <index>
         "$(urlenc "$OBFS_PW")" "$tlsarg" "$(urlenc "${T_HY2[$i]}")"
 }
 
-# ---------- §13b 多客户端订阅输出 ----------
-# 支持的客户端：sing-box（outbounds JSON）/ clash（mihomo YAML）/ v2rayn（base64 URI）/ shadowrocket（明文 URI）
-normalize_sub_clients() {
-    local c out=""
-    for c in ${SUB_CLIENTS//,/ }; do
-        case "${c,,}" in
-            sing-box|singbox|sb) c="sing-box";;
-            clash|mihomo|clash-meta) c="clash";;
-            v2rayn|v2ray|v2rayng) c="v2rayn";;
-            shadowrocket|rocket|sr) c="shadowrocket";;
-            "") continue;;
-            *) die "--sub-clients 不支持: $c（可用: sing-box,clash,v2rayn,shadowrocket）";;
-        esac
-        [[ ,$out, == *,$c,* ]] || out+="${out:+,}$c"
-    done
-    SUB_CLIENTS="$out"
-}
-sub_client_enabled() { [[ ",${SUB_CLIENTS:-}," == *",$1,"* ]]; }
-yaml_escape() { local s="$1"; s="${s//\\/\\\\}"; s="${s//\"/\\\"}"; printf '%s' "$s"; }
-
-write_subscriptions() {
-    [[ -n ${SUB_CLIENTS:-} ]] || return 0
-    normalize_sub_clients
-    local dir="/root/vps-init.sub" i hop
-    local -a links=()
-    for i in "${!NODE_IPS[@]}"; do
-        nat_ip_needs "${NODE_IPS[$i]}" vless && links+=("$(vless_link_for "$i")")
-        nat_ip_needs "${NODE_IPS[$i]}" hy2 && links+=("$(hy2_link_for "$i")")
-        nat_ip_needs "${NODE_IPS[$i]}" anytls && links+=("$(anytls_link_for "$i")")
-        nat_ip_needs "${NODE_IPS[$i]}" ss && links+=("$(ss_link_for "$i")")
-        nat_ip_needs "${NODE_IPS[$i]}" tuic && links+=("$(tuic_link_for "$i")")
-    done
-    ( umask 077; mkdir -p "$dir" )
-    ( umask 077; printf '%s\n' "${links[@]}" > "$dir/links.txt" )
-    if sub_client_enabled v2rayn; then
-        ( umask 077; printf '%s\n' "${links[@]}" | base64 -w0 > "$dir/v2rayn.txt" )
-    fi
-    if sub_client_enabled shadowrocket; then
-        ( umask 077; printf '%s\n' "${links[@]}" > "$dir/shadowrocket.txt" )
-    fi
-    if sub_client_enabled sing-box; then
-        ( umask 077; printf '%s\n' "${outbounds_render:-}" > "$dir/sing-box.json" )
-    fi
-    if sub_client_enabled clash; then
-        local y="$dir/clash.yaml"
-        ( umask 077
-          {
-            printf 'proxies:/n'
-            for i in "${!NODE_IPS[@]}"; do
-                if nat_ip_needs "${NODE_IPS[$i]}" vless; then
-                    printf '  - name: "%s"\n' "$(yaml_escape "${T_VL[$i]}")"
-                    printf '    type: vless\n'
-                    printf '    server: %s\n' "$(client_host_for "${NODE_IPS[$i]}")"
-                    printf '    port: %s\n' "$(client_port_for vless "${NODE_IPS[$i]}")"
-                    printf '    uuid: %s\n' "$UUID"
-                    printf '    network: tcp\n    tls: true\n    udp: true\n'
-                    printf '    flow: xtls-rprx-vision\n'
-                    printf '    servername: %s\n' "$REALITY_SNI"
-                    printf '    client-fingerprint: chrome\n'
-                    printf '    reality-opts:/n      public-key: %s\n      short-id: %s\n' "$REALITY_PUB" "$SHORT_ID"
-                fi
-                if nat_ip_needs "${NODE_IPS[$i]}" hy2; then
-                    hop="$(hop_range_for_ip "${NODE_IPS[$i]}")"
-                    printf '  - name: "%s"\n' "$(yaml_escape "${T_HY2[$i]}")"
-                    printf '    type: hysteria2\n'
-                    printf '    server: %s\n' "$(client_host_for "${NODE_IPS[$i]}")"
-                    printf '    port: %s\n' "$(client_port_for hy2 "${NODE_IPS[$i]}")"
-                    printf '    password: "%s"\n' "$(yaml_escape "$HY2_PW")"
-                    printf '    sni: %s\n    skip-cert-verify: true\n' "$CERT_CN"
-                    printf '    obfs: salamander\n    obfs-password: "%s"\n' "$(yaml_escape "$OBFS_PW")"
-                    printf '    alpn:/n      - h3\n'
-                    [[ -n $hop ]] && printf '    ports: "%s"\n' "${hop/:/-}"
-                fi
-                if nat_ip_needs "${NODE_IPS[$i]}" ss; then
-                    printf '  - name: "%s"\n' "$(yaml_escape "${T_SS[$i]}")"
-                    printf '    type: ss\n'
-                    printf '    server: %s\n' "$(client_host_for "${NODE_IPS[$i]}")"
-                    printf '    port: %s\n' "$(client_port_for ss "${NODE_IPS[$i]}")"
-                    printf '    cipher: %s\n' "$SS_METHOD"
-                    printf '    password: "%s"\n' "$(yaml_escape "$SS_PW")"
-                    printf '    udp: true\n'
-                fi
-                if nat_ip_needs "${NODE_IPS[$i]}" tuic; then
-                    printf '  - name: "%s"\n' "$(yaml_escape "${T_TUIC[$i]}")"
-                    printf '    type: tuic\n'
-                    printf '    server: %s\n' "$(client_host_for "${NODE_IPS[$i]}")"
-                    printf '    port: %s\n' "$(client_port_for tuic "${NODE_IPS[$i]}")"
-                    printf '    uuid: %s\n' "$TUIC_UUID"
-                    printf '    password: "%s"\n' "$(yaml_escape "$TUIC_PW")"
-                    printf '    congestion-controller: bbr\n    udp-relay-mode: native\n'
-                    printf '    sni: %s\n    skip-cert-verify: true\n    alpn://n      - h3\n' "$CERT_CN"
-                fi
-                if nat_ip_needs "${NODE_IPS[$i]}" anytls; then
-                    printf '  - name: "%s"\n' "$(yaml_escape "${T_ANY[$i]}")"
-                    printf '    type: anytls\n'
-                    printf '    server: %s\n' "$(client_host_for "${NODE_IPS[$i]}")"
-                    printf '    port: %s\n' "$(client_port_for anytls "${NODE_IPS[$i]}")"
-                    printf '    password: "%s"\n' "$(yaml_escape "$ANYTLS_PW")"
-                    printf '    sni: %s\n    skip-cert-verify: true\n' "$CERT_CN"
-                    printf '    udp: true\n'
-                fi
-            done
-            printf 'proxy-groups:/n'
-            printf '  - name: "PROXY"\n    type: select\n    proxies:/n'
-            for i in "${!NODE_IPS[@]}"; do
-                nat_ip_needs "${NODE_IPS[$i]}" vless && printf '      - "%s"\n' "$(yaml_escape "${T_VL[$i]}")"
-                nat_ip_needs "${NODE_IPS[$i]}" hy2 && printf '      - "%s"\n' "$(yaml_escape "${T_HY2[$i]}")"
-                nat_ip_needs "${NODE_IPS[$i]}" anytls && printf '      - "%s"\n' "$(yaml_escape "${T_ANY[$i]}")"
-                nat_ip_needs "${NODE_IPS[$i]}" ss && printf '      - "%s"\n' "$(yaml_escape "${T_SS[$i]}")"
-                nat_ip_needs "${NODE_IPS[$i]}" tuic && printf '      - "%s"\n' "$(yaml_escape "${T_TUIC[$i]}")"
-            done
-            printf 'rules:/n  - MATCH,PROXY\n'
-          } > "$y"
-        )
-    fi
-    if [[ ",${SUB_ITEMS:-}," == *",qr,"* ]] && command -v qrencode >/dev/null 2>&1; then
-        mkdir -p "$dir/qr"
-        for i in "${!links[@]}"; do
-            qrencode -o "$dir/qr/node-$((i+1)).png" "${links[$i]}" 2>/dev/null || true
-        done
-    fi
-    chmod -R go-rwx "$dir" 2>/dev/null || true
-    ok "订阅已输出到 ${dir}（客户端：${SUB_CLIENTS}）"
-}
-
 json_ss_out() { # <ip> <tag>
     local ip="$1" tag="$2"
     [[ -n $ip ]] || die "内部错误：json_ss_out 的 ip 为空"
@@ -5752,20 +5591,20 @@ ss_link_for() { # <index>
         "$(client_port_for ss "${NODE_IPS[$i]}")" "$(urlenc "${T_SS[$i]}")"
 }
 
-tuic_link_for() { # <index>
-    local i="$1"
-    printf 'tuic://%s:%s@%s:%s?congestion_control=bbr&alpn=h3&sni=%s&insecure=1#%s' \
-        "$TUIC_UUID" "$(urlenc "$TUIC_PW")" \
-        "$(link_host "$(client_host_for "${NODE_IPS[$i]}")")" \
-        "$(client_port_for tuic "${NODE_IPS[$i]}")" "$CERT_CN" "$(urlenc "${T_TUIC[$i]}")"
-}
-
 anytls_link_for() { # <index>
     local i="$1"
     printf 'anytls://%s@%s:%s/?sni=%s&insecure=1#%s' \
         "$(urlenc "$ANYTLS_PW")" "$(link_host "$(client_host_for "${NODE_IPS[$i]}")")" \
         "$(client_port_for anytls "${NODE_IPS[$i]}")" "$CERT_CN" \
         "$(urlenc "${T_ANY[$i]}")"
+}
+
+tuic_link_for() { # <index>
+    local i="$1"
+    printf 'tuic://%s:%s@%s:%s?congestion_control=bbr&alpn=h3&sni=%s&insecure=1#%s' \
+        "$TUIC_UUID" "$(urlenc "$TUIC_PW")" \
+        "$(link_host "$(client_host_for "${NODE_IPS[$i]}")")" \
+        "$(client_port_for tuic "${NODE_IPS[$i]}")" "$CERT_CN" "$(urlenc "${T_TUIC[$i]}")"
 }
 
 # ============================================================
