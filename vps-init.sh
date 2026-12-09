@@ -3026,12 +3026,32 @@ tui_protocols() {
     [[ $sel == "$PROTOCOLS" ]] && { tui_msg "协议未变化"; return 0; }
     tui_confirm "协议将改为：${sel}
 
-会重跑模块 3/6/8/9 并生成新配置：
-- 已有协议凭据保留（--preserve-secrets），旧客户端继续可用
-- 新增协议会自动生成缺失的密码
-继续？" || return 0
-    bash "$(tui_self)" --yes --protocols "$sel" --only singbox --new-config --preserve-secrets
-    tui_pause "协议已更新：${sel}"
+会重跑模块 3/6/8/9 并生成新配置。继续？" || return 0
+    local rotate=0 extra=()
+    if tui_confirm "是否同时更新密码/密钥？
+
+选「是」= 全套轮换（UUID / Reality / hy2 / AnyTLS / SS / TUIC 全部重生成，旧客户端需重新导入）
+选「否」= 保留现有凭据，只增删协议节点（旧客户端继续可用）"; then
+        rotate=1
+    else
+        extra+=(--preserve-secrets)
+    fi
+    bash "$(tui_self)" --yes --protocols "$sel" --only singbox --new-config "${extra[@]}"
+    if (( rotate == 1 )); then
+        tui_pause "协议已更新，密码/密钥已全部轮换"
+    else
+        tui_pause "协议已更新，现有凭据保持不变"
+    fi
+}
+
+tui_doctor() {
+    local o; o="$(bash "$(tui_self)" --doctor 2>&1 | tail -60)"
+    tui_msg "${o:-doctor 无输出}"
+}
+
+tui_logs() {
+    local o; o="$(journalctl -u sing-box -n 40 --no-pager 2>&1 | tail -40)"
+    tui_msg "${o:-无 sing-box 日志（可能未安装）}"
 }
 
 tui_probe() {
@@ -3089,9 +3109,9 @@ tui_deploy() {
     local mods; mods="$(printf '%s' "$sel" | tr -d '"' | tr ' ' ',' | sed 's/^,//; s/,$//')"
     [[ -n $mods ]] || { tui_msg "未选择模块"; return 0; }
     local mode=keep
-    tui_confirm "是否生成新配置并轮换凭据？
-选「是」= 新配置（旧客户端需重新导入）
-选「否」= 沿用旧配置（不改任何文件/凭据）" && mode=new
+    tui_confirm "是否更新 sing-box 配置与密码/密钥？
+选「是」= 生成新配置并轮换凭据（旧客户端需重新导入）
+选「否」= 沿用旧配置（config.json、密码、密钥全部不动）" && mode=new
     bash "$(tui_self)" --yes --modules "$mods" --config-mode "$mode"
     tui_pause "所选模块执行完毕（模式：${mode}）"
 }
@@ -3105,7 +3125,8 @@ run_tui() {
         c="$("$b" --title "vps-init TUI [sing-box: ${_st}]" --menu "sing-box 开荒管理" 22 80 10 \
             1 "状态概览" 2 "协议管理（5 种协议）" 3 "节点清单" \
             4 "TCP 调优" 5 "sing-box 保活" 6 "端口占用预检" \
-            7 "部署 / 重跑模块" 8 "查看交付信息" 9 "探针（Komari）" 0 "退出" 3>&1 1>&2 2>&3)" || break
+            7 "部署 / 重跑模块" 8 "查看交付信息" 9 "探针（Komari）" \
+            10 "诊断（doctor）" 11 "sing-box 日志" 0 "退出" 3>&1 1>&2 2>&3)" || break
         case "$c" in
             1) tui_msg "$(bash "$src" --status 2>&1)";;
             2) tui_protocols;;
@@ -3116,6 +3137,8 @@ run_tui() {
             7) tui_deploy;;
             8) tui_msg "$( [[ -f /root/vps-init.info ]] && head -40 /root/vps-init.info || echo '尚无交付文件（未部署或未执行模块 9）')";;
             9) tui_probe;;
+            10) tui_doctor;;
+            11) tui_logs;;
             0) break;;
         esac
     done

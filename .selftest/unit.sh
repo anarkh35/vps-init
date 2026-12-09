@@ -1449,7 +1449,7 @@ chk "帮助包含 --tui" '1' \
 echo "=========== T48 TUI 优化 / 保留凭据 ==========="
 chk "--preserve-secrets 只补缺失凭据" '1' \
     "$( declare -f m_singbox | grep -c 'PRESERVE_SECRETS' )"
-chk "TUI 协议面板使用保留凭据" '2' \
+chk "TUI 协议面板使用保留凭据" '1' \
     "$( declare -f tui_protocols | grep -c 'preserve-secrets' )"
 chk "TUI 端口预检是真检查" '2' \
     "$( declare -f tui_ports | grep -c 'ss -H\|被占用' )"
@@ -1459,7 +1459,7 @@ chk "TUI 部署面板可选 keep/new" '1' \
     "$( declare -f tui_deploy | grep -c 'config-mode' )"
 chk "TUI 标题显示服务状态" '1' \
     "$( declare -f run_tui | grep -c 'sing-box: ' )"
-chk "帮助包含 --preserve-secrets" '5' \
+chk "帮助包含 --preserve-secrets" '4' \
     "$( grep -c -- '--preserve-secrets' "$SELF/../vps-init.sh" )"
 
 echo "=========== T49 NAT 多网卡 ==========="
@@ -1503,6 +1503,24 @@ chk "off 会删看门狗单元" '1' \
     "$( declare -f install_keepalive_if_needed | grep -c 'rm -f /etc/systemd/system/vps-init-keepalive.service' )"
 chk "off 后 daemon-reload" '2' \
     "$( declare -f install_keepalive_if_needed | grep -c 'daemon-reload' )"
+
+echo "=========== T53 TUI 完善 / 重跑选择 ==========="
+chk "协议面板可选轮换凭据" '1' \
+    "$( declare -f tui_protocols | grep -c '是否同时更新密码/密钥' )"
+chk "协议面板保留凭据分支" '1' \
+    "$( declare -f tui_protocols | grep -c 'preserve-secrets' )"
+chk "部署面板明确轮换凭据" '1' \
+    "$( declare -f tui_deploy | grep -c '更新 sing-box 配置与密码/密钥' )"
+chk "TUI 诊断面板" '1' \
+    "$( declare -f tui_doctor | grep -c -- '--doctor' )"
+chk "TUI 日志面板" '1' \
+    "$( declare -f tui_logs | grep -c 'journalctl -u sing-box' )"
+chk "菜单含诊断/日志" '1' \
+    "$( declare -f run_tui | grep -c '诊断（doctor）\|sing-box 日志' )"
+chk "--yes 默认 keep 不覆盖配置" 'keep' \
+    "$( d=$(mktemp -d); : > "$d/s"; : > "$d/c"; RERUN_MODE=''; ASSUME_YES=1; STATE_FILE="$d/s"; SB_CONF="$d/c"; choose_rerun_mode >/dev/null 2>&1; printf %s "$RERUN_MODE"; rm -rf "$d" )"
+chk "--config-mode new 明确生效" 'new' \
+    "$( RERUN_MODE=new; ASSUME_YES=1; STATE_FILE=/nonexistent; SB_CONF=/nonexistent; choose_rerun_mode >/dev/null 2>&1; printf %s "$RERUN_MODE" )"
 
 echo
 echo "================================================"
