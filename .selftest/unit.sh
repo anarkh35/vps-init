@@ -1554,6 +1554,18 @@ chk "TUI 卸载可清状态" '1' \
 chk "菜单含维护" '1' \
     "$( declare -f run_tui | grep -c '维护（回滚/卸载）' )"
 
+echo "=========== T51 模块 10 交互与探针漂移 ==========="
+chk "菜单可切换模块 10" '1' \
+    "$( declare -f menu_select | grep -c '10)' )"
+chk "全选包含 10 个模块" '1' \
+    "$( declare -f menu_select | grep -c '1 1 1 1 1 1 1 1 1 1' )"
+chk "全不选包含 10 个模块" '1' \
+    "$( declare -f menu_select | grep -c '0 0 0 0 0 0 0 0 0 0' )"
+chk "帮助有效值 1-10" '1' \
+    "$( grep -c '有效值 1-10' "$SELF/../vps-init.sh" )"
+chk "探针参数漂移提示" '1' \
+    "$( declare -f m_probe | grep -c '要切换请加 --rerun-done' )"
+
 echo
 echo "================================================"
 printf '通过 %d 项，失败 %d 项\n' "$pass" "$fail"

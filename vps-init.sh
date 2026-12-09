@@ -56,7 +56,7 @@ fi #
 #   §8  状态存取          STATE_KEYS / save_state / load_state
 #   §9  环境校验          preflight
 #   §10 模块注册表         MOD_NAMES / MOD_FUNCS / MOD_ON / menu_select
-#   §11 业务模块 1-9       m_base … m_summary
+#   §11 业务模块 1-10      m_base … m_summary / m_probe
 #   §12 JSON 构造器        json_escape / j_kv / j_lit / j_obj / j_arr
 #   §13 配置渲染           render_config / render_client_outbounds / 分享链接
 #   §14 只读状态           show_status
@@ -894,7 +894,7 @@ usage() {
   --acme-ca NAME        证书颁发机构，默认 letsencrypt；可选 letsencrypt_test / zerossl /
                         buypass / buypass_test / google / googletest / sslcom，
                         或直接给 CA 的 http(s) 地址（原样传给 acme.sh --server）
-  --modules LIST        只执行指定模块，如 1,2,3（有效值 1-9，逗号分隔；不支持 1-9 范围写法）
+  --modules LIST        只执行指定模块，如 1,2,3（有效值 1-10，逗号分隔；不支持 1-10 范围写法）
                         非法模块号会被忽略并告警；全部非法则直接报错退出，不静默空跑
   --keep-config         重跑二选一之「沿用旧配置」：完整保留 config.json 与全部密码/密钥/证书，
                         不覆盖、不改动、不重启 sing-box；已下发的客户端继续可用
@@ -2220,7 +2220,7 @@ MOD_NAMES=(
     "SSH 加固（改端口+密钥登录）"
     "防火墙（iptables/ip6tables 持久化）"
     "fail2ban 防爆破"
-    "TCP 调优（仅安装 tcpfit，调优手动执行）"
+    "TCP 调优（tcpfit + 自动/一键调优）"
     "sing-box 安装 + 密钥与证书"
     "Reality 回落站（Caddy + 证书）"
     "生成 sing-box 配置并启动"
@@ -2269,9 +2269,9 @@ menu_select() {
         draw_menu
         read -r -p "选择: " c || { echo; warn "输入结束（非交互环境），退出。非交互请用 --yes 或 --modules"; exit 0; }
         case "$c" in
-            [1-9]) local i=$((c-1)); MOD_ON[$i]=$((1-MOD_ON[$i]));;
-            a|A) MOD_ON=(1 1 1 1 1 1 1 1 1);;
-            n|N) MOD_ON=(0 0 0 0 0 0 0 0 0);;
+            [1-9]|10) local i=$((c-1)); MOD_ON[$i]=$((1-MOD_ON[$i]));;
+            a|A) MOD_ON=(1 1 1 1 1 1 1 1 1 1);;
+            n|N) MOD_ON=(0 0 0 0 0 0 0 0 0 0);;
             r|R) break;;
             q|Q) exit 0;;
             *) warn "无效输入";;
@@ -5317,6 +5317,12 @@ m_probe() {
         return 0
     fi
     [[ $day =~ ^([1-9]|[12][0-9]|3[01])$ ]] || die "探针重置日必须是 1-31（收到: ${day}）"
+    if feature_done probe; then
+        local _cur; _cur="$(systemctl show komari-agent -p ExecStart --value 2>/dev/null || true)"
+        if [[ -n $_cur ]] && [[ $_cur != *"$tk"* || $_cur != *"$ep"* ]]; then
+            warn "已安装的探针端点/Token 与本次不同；要切换请加 --rerun-done（不加则保持现状）"
+        fi
+    fi
     if ! decide_done probe "Komari 探针 Agent"; then
         ok "Komari Agent 已安装，跳过（强制重装加 --rerun-done）"
         return 0
