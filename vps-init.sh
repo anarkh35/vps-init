@@ -535,6 +535,7 @@ init_defaults() {
     ONLY_KEEPALIVE="${ONLY_KEEPALIVE:-0}"
     TUI="${TUI:-0}"
     NAT_ONLY="${NAT_ONLY:-0}"
+    ROLLBACK_CONFIG="${ROLLBACK_CONFIG:-0}"
     PRESERVE_SECRETS="${PRESERVE_SECRETS:-0}"
     BIND_ADDR_V4="${BIND_ADDR_V4:-}"
     BIND_ADDR_V6="${BIND_ADDR_V6:-}"
@@ -909,6 +910,7 @@ usage() {
   --print-outbounds     仅渲染客户端 outbounds 到 stdout（可配 --ips，或 IP=1.2.3.4 环境变量）
   --tui                 打开终端图形面板（whiptail/dialog；零常驻、零端口）
   --nat-wizard-only     只运行 NAT 分族端口向导并保存，不执行任何模块
+  --rollback-config     回滚 sing-box 配置到最近一次备份（校验通过才重启）
   --preserve-secrets    与 --new-config 搭配：只补缺失凭据，不清空已有凭据（增删协议用）
   --bind-addr-v4 ADDR   多网卡/NAT：显式指定服务端 bind 的本机 v4 地址（默认按默认路由推断）
   --bind-addr-v6 ADDR   同上，v6（多网卡或策略路由时必须显式给，避免选错落地地址）
@@ -1633,6 +1635,7 @@ parse_cli_args() {
             --node-list) NODE_LIST=1; shift;;
             --tui) TUI=1; shift;;
             --nat-wizard-only) NAT_ONLY=1; shift;;
+            --rollback-config) ROLLBACK_CONFIG=1; shift;;
             --preserve-secrets) PRESERVE_SECRETS=1; shift;;
             --bind-addr-v4) need_val "$@"; BIND_ADDR_V4="$2"; shift 2;;
             --bind-addr-v6) need_val "$@"; BIND_ADDR_V6="$2"; shift 2;;
@@ -3047,6 +3050,24 @@ tui_protocols() {
     fi
 }
 
+tui_maint() {
+    local b; b="$(tui_bin)" || return 1
+    local c
+    c="$("$b" --title "维护" --menu "危险操作，均需二次确认" 14 74 4 \
+        1 "回滚 sing-box 配置到最近备份" 2 "卸载代理部署（保留 SSH/fail2ban）" 3 "卸载并删除状态（彻底遗忘）" 3>&1 1>&2 2>&3)" || return 0
+    case "$c" in
+        1) bash "$(tui_self)" --rollback-config; tui_pause "配置回滚结束";;
+        2) tui_confirm "卸载将删除 sing-box、配置、证书、回落站与交付文件。
+SSH / fail2ban / tcpfit 保留。确认？" || return 0
+           tui_confirm "最后确认：现在执行卸载？" || return 0
+           bash "$(tui_self)" --uninstall --yes; tui_pause "卸载结束";;
+        3) tui_confirm "将卸载并删除 state.env（本机部署记录彻底清空）。
+确认？" || return 0
+           tui_confirm "最后确认：卸载并清空状态？" || return 0
+           bash "$(tui_self)" --uninstall --yes --purge-state; tui_pause "卸载并清空状态结束";;
+    esac
+}
+
 tui_nat() {
     bash "$(tui_self)" --nat-wizard-only
     tui_pause "NAT 端口向导结束"
@@ -3146,12 +3167,12 @@ run_tui() {
     while true; do
         local c
         local _st; _st="$(systemctl is-active sing-box 2>/dev/null || echo unknown)"
-        c="$("$b" --title "vps-init TUI [sing-box: ${_st}]" --menu "sing-box 开荒管理" 24 82 13 \
+        c="$("$b" --title "vps-init TUI [sing-box: ${_st}]" --menu "sing-box 开荒管理" 25 82 14 \
             1 "状态概览" 2 "协议管理（5 种协议）" 3 "节点清单" \
             4 "TCP 调优" 5 "sing-box 保活" 6 "端口占用预检" \
             7 "部署 / 重跑模块" 8 "查看交付信息" 9 "探针（Komari）" \
             10 "诊断（doctor）" 11 "sing-box 日志" \
-            12 "NAT 端口向导" 13 "客户端域名（v4/v6）" 0 "退出" 3>&1 1>&2 2>&3)" || break
+            12 "NAT 端口向导" 13 "客户端域名（v4/v6）" 14 "维护（回滚/卸载）" 0 "退出" 3>&1 1>&2 2>&3)" || break
         case "$c" in
             1) tui_msg "$(bash "$src" --status 2>&1)";;
             2) tui_protocols;;
@@ -3166,6 +3187,7 @@ run_tui() {
             11) tui_logs;;
             12) tui_nat;;
             13) tui_domain;;
+            14) tui_maint;;
             0) break;;
         esac
     done
@@ -6254,6 +6276,35 @@ acquire_instance_lock() {
     fi
 }
 
+cmd_rollback_config() {
+    [[ $EUID -eq 0 ]] || die "回滚配置需要 root"
+    local latest pre ts
+    latest="$(ls -t /root/.vps-init.config.json.*.bak 2>/dev/null | head -1 || true)"
+    [[ -n $latest ]] || die "没有找到配置备份（/root/.vps-init.config.json.*.bak）"
+    if [[ -z ${ASSUME_YES:-} ]]; then
+        hr
+        printf '  将把 /etc/sing-box/config.json 回滚到：\n    %s\n' "$latest"
+        printf '  回滚前会备份当前配置；sing-box check 通过后才重启服务。\n'
+        printf '  注意：state.env 不会回滚，凭据可能与旧配置不一致。\n'
+        hr
+        ask_yn "确认回滚配置？" n || die "已取消（未做任何改动）"
+    fi
+    ts="$(date +%Y%m%d-%H%M%S)"
+    pre="/root/.vps-init.config.json.pre-rollback.${ts}.bak"
+    if [[ -f /etc/sing-box/config.json ]]; then
+        cp -a /etc/sing-box/config.json "$pre" || die "备份当前配置失败，已中止"
+    fi
+    cp -a "$latest" /etc/sing-box/config.json || die "写入回滚配置失败"
+    if ! sing-box check -c /etc/sing-box/config.json >/dev/null 2>&1; then
+        [[ -f $pre ]] && cp -a "$pre" /etc/sing-box/config.json
+        die "回滚后的配置未通过 sing-box check，已还原当前配置"
+    fi
+    systemctl restart sing-box >/dev/null 2>&1 || die "配置校验通过但 sing-box 重启失败：journalctl -u sing-box -n 50"
+    ok "已回滚配置：${latest}"
+    [[ -f $pre ]] && info "回滚前配置备份：${pre}"
+    warn "state.env 未回滚：若客户端连不上，请核对凭据或重跑 --modules 6,8,9"
+}
+
 cmd_uninstall() {
     _UNINSTALL_PURGE_FAIL=0
     if [[ -z ${ASSUME_YES:-} ]]; then
@@ -7477,6 +7528,12 @@ main() {
 
     load_state
     validate_protocols
+    if [[ ${ROLLBACK_CONFIG:-0} -eq 1 ]]; then
+        preflight
+        cmd_rollback_config
+        exit 0
+    fi
+
     if [[ ${NAT_ONLY:-0} -eq 1 ]]; then
         [[ $EUID -eq 0 ]] || die "NAT 向导需要 root"
         preflight

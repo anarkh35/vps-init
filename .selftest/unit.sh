@@ -1536,6 +1536,24 @@ chk "域名输入做格式校验" '2' \
 chk "菜单含 NAT/域名" '1' \
     "$( declare -f run_tui | grep -c 'NAT 端口向导' )"
 
+echo "=========== T55 维护：回滚/卸载 ==========="
+chk "--rollback-config 入口" '1' \
+    "$( grep -c -- '--rollback-config) ROLLBACK_CONFIG=1' "$SELF/../vps-init.sh" )"
+chk "回滚前备份当前配置" '1' \
+    "$( declare -f cmd_rollback_config | grep -c 'pre-rollback' )"
+chk "回滚后 sing-box check" '1' \
+    "$( declare -f cmd_rollback_config | grep -c 'sing-box check -c' )"
+chk "校验失败自动还原" '1' \
+    "$( declare -f cmd_rollback_config | grep -c '已还原当前配置' )"
+chk "TUI 维护子菜单" '1' \
+    "$( declare -f tui_maint | grep -c '回滚 sing-box 配置' )"
+chk "TUI 卸载保留状态" '2' \
+    "$( declare -f tui_maint | grep -c -- '--uninstall --yes' )"
+chk "TUI 卸载可清状态" '1' \
+    "$( declare -f tui_maint | grep -c -- '--purge-state' )"
+chk "菜单含维护" '1' \
+    "$( declare -f run_tui | grep -c '维护（回滚/卸载）' )"
+
 echo
 echo "================================================"
 printf '通过 %d 项，失败 %d 项\n' "$pass" "$fail"
