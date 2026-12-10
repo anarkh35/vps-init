@@ -1380,7 +1380,8 @@ nat_ip_needs() { # <ip> <vless|hy2>
 die_if_no_proxy_family() {
     # 「只做管理」是明确的整机意图：两族都不跑代理正是目标，不能当成配置错误拦下来。
     [[ ${MANAGE_ONLY:-0} -eq 0 ]] || return 0
-    [[ ${NAT_V4_SERVICES:-} == ssh-only && ${NAT_V6_SERVICES:-} == ssh-only ]] || return 0
+    # 状态文件可能被手工编辑成 SSH-ONLY 等大小写：比较一律归一化，避免前置拦截失效
+    [[ ${NAT_V4_SERVICES,,} == ssh-only && ${NAT_V6_SERVICES,,} == ssh-only ]] || return 0
     die "v4 / v6 都设为 ssh-only：没有任何地址族能承载代理节点。请至少保留一族可跑代理（把 SSH 迁到另一族、把端口让给 vless），让服务商增加外部端口，或整机改用 --manage-only 只做管理"
 }
 
@@ -4641,7 +4642,7 @@ interactive_nat_wizard() {
     # 两族都选「不开启端口转发映射」→ 整机没有任何族能跑代理，
     # 自动升级成整机「只做管理」，让 sing-box / 防火墙 / 客户端配置也一并取消。
     # （CLI 直接写两族 ssh-only 仍按上一轮规则报错，只有向导里的明确表态才升级。）
-    if [[ ${NAT_V4_SERVICES:-} == ssh-only && ${NAT_V6_SERVICES:-} == ssh-only ]]; then
+    if [[ ${NAT_V4_SERVICES,,} == ssh-only && ${NAT_V6_SERVICES,,} == ssh-only ]]; then
         MANAGE_ONLY=1; NAT_MODE=force
         info "v4 / v6 都选择只做管理 → 整机进入「只做管理」模式：sing-box / 防火墙 / 客户端配置全部取消"
     elif [[ ${NAT_V4_OPEN:-0} -eq 1 && ${NAT_V6_OPEN:-0} -eq 1 ]]; then
@@ -5555,10 +5556,10 @@ m_summary() {
         printf '  顺序：先全部 vless，再全部 hy2\n'
         [[ -n ${NAT_V4_SERVICES:-} ]] \
             && printf '  v4 节点策略：%s（--nat-v4-services）\n' \
-                "$([[ ${NAT_V4_SERVICES} == ssh-only ]] && echo '端口只供 SSH，不生成 v4 代理节点' || echo "仅保留 ${NAT_V4_SERVICES}")"
+                "$([[ ${NAT_V4_SERVICES,,} == ssh-only ]] && echo '端口只供 SSH，不生成 v4 代理节点' || echo "仅保留 ${NAT_V4_SERVICES}")"
         [[ -n ${NAT_V6_SERVICES:-} ]] \
             && printf '  v6 节点策略：%s（--nat-v6-services）\n' \
-                "$([[ ${NAT_V6_SERVICES} == ssh-only ]] && echo '端口只供 SSH，不生成 v6 代理节点' || echo "仅保留 ${NAT_V6_SERVICES}")"
+                "$([[ ${NAT_V6_SERVICES,,} == ssh-only ]] && echo '端口只供 SSH，不生成 v6 代理节点' || echo "仅保留 ${NAT_V6_SERVICES}")"
         printf '  用法：粘进客户端配置的 outbounds 数组；若客户端还没有 direct/block，请自行补上\n'
         printf '  客户端版本：JSON 里 hy2 的 certificate_public_key_sha256 字段需 sing-box ≥ 1.13；\n'
         printf '             启用端口跳跃时 hop_interval_max 字段需 ≥ 1.14（旧版严格校验未知字段会整份拒收）；\n'

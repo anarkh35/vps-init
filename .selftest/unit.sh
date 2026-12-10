@@ -1566,6 +1566,28 @@ chk "帮助有效值 1-10" '1' \
 chk "探针参数漂移提示" '1' \
     "$( declare -f m_probe | grep -c '要切换请加 --rerun-done' )"
 
+echo "=========== T37 NAT 分族行为矩阵 ==========="
+# 受限族：脚本不给它下发 DNAT / server_ports，跳跃段必须为空（否则客户端会拿到连不上的段）
+chk "受限族不返回跳跃段" '' \
+    "$( NAT_ACTIVE=1; NAT_V4_OPEN=0; NAT_V6_OPEN=0; HOP_RANGE='30000:50000'; hop_range_for_ip 1.2.3.4 )"
+chk "全开放族保留跳跃段" '30000:50000' \
+    "$( NAT_ACTIVE=1; NAT_V4_OPEN=1; NAT_V6_OPEN=0; HOP_RANGE='30000:50000'; hop_range_for_ip 1.2.3.4 )"
+chk "v6 受限族不返回跳跃段" '' \
+    "$( NAT_ACTIVE=1; NAT_V4_OPEN=1; NAT_V6_OPEN=0; HOP_RANGE='30000:50000'; hop_range_for_ip 2606:4700::1 )"
+# 手工把 state 改成大写后，前置拦截仍要生效（否则两族 ssh-only 会继续部署出空配置）
+chk "ssh-only 大写也能被前置拦截" '1' \
+    "$( MANAGE_ONLY=0; NAT_V4_SERVICES='SSH-ONLY'; NAT_V6_SERVICES='ssh-only'; \
+        ( die_if_no_proxy_family ) >/dev/null 2>&1; [[ $? -ne 0 ]] && echo 1 || echo 0 )"
+# NAT + --ips：对外地址不变，但 BIND_MAP 必须补上本机落地地址（hy2 不能 bind 公网 IP）
+chk "NAT + --ips 生成 BIND_MAP" '10.0.0.5' \
+    "$( NAT_ACTIVE=1; IP_LIST='1.2.3.4'; collect_local_addrs() { printf '10.0.0.5\n'; }; \
+        detect_ips >/dev/null 2>&1; printf '%s' "${BIND_MAP[1.2.3.4]:-}" )"
+chk "NAT + --ips 不改对外地址" '1.2.3.4' \
+    "$( NAT_ACTIVE=1; IP_LIST='1.2.3.4'; collect_local_addrs() { printf '10.0.0.5\n'; }; \
+        detect_ips >/dev/null 2>&1; printf '%s' "${NODE_IPS[0]:-}" )"
+chk "非 NAT + --ips 不写 BIND_MAP" '' \
+    "$( NAT_ACTIVE=0; IP_LIST='1.2.3.4'; detect_ips >/dev/null 2>&1; printf '%s' "${BIND_MAP[1.2.3.4]:-}" )"
+
 echo
 echo "================================================"
 printf '通过 %d 项，失败 %d 项\n' "$pass" "$fail"
