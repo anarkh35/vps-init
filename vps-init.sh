@@ -166,6 +166,21 @@ show_node_list() {
 
 # 协议选择：vless / hy2 / anytls
 protocol_enabled() { [[ ",${PROTOCOLS:-vless,hy2}," == *",$1,"* ]]; }
+# 版本比较：a >= b。用 sort -V 而非字符串比较（1.9.0 < 1.12.0 但字符串更大）
+version_ge() { [[ ${1:-0} == "$(printf '%s\n%s\n' "${1:-0}" "${2:-0}" | sort -V | tail -1)" ]]; }
+
+# 服务端最低版本：只约束「服务端做不到」的特性。
+#   anytls ≥ 1.12；SS2022 ≥ 1.8。
+# 注意：certificate_public_key_sha256 数组（≥1.13）与 hop_interval_max（≥1.14）
+# 是**客户端 outbounds** 字段，服务端 1.12 照样能正常提供服务 —— 不能拿它抬高
+# 服务端下限，否则会把本来能跑的机器拦在门外（客户端版本要求已在交付摘要注明）。
+singbox_required_version() {
+    local need="1.0.0"
+    protocol_enabled anytls && need="1.12.0"
+    protocol_enabled ss && { version_ge "1.8.0" "$need" && need="1.8.0"; }
+    printf '%s' "$need"
+}
+
 validate_protocols() {
     local p seen=""
     [[ -n ${PROTOCOLS:-} ]] || die "--protocols 不能为空（示例: --protocols vless,hy2）"
@@ -1385,6 +1400,29 @@ die_if_no_proxy_family() {
     die "v4 / v6 都设为 ssh-only：没有任何地址族能承载代理节点。请至少保留一族可跑代理（把 SSH 迁到另一族、把端口让给 vless），让服务商增加外部端口，或整机改用 --manage-only 只做管理"
 }
 
+# 同一端口被两个启用协议 / SSH / 回落站同时占用时，必须在写配置前拦住：
+# sing-box check 不做 bind，只有 restart 才报 address already in use —— 那时旧配置已被覆盖。
+validate_port_uniqueness() {
+    local -A _seen=()
+    local -a _items=()
+    protocol_enabled vless  && _items+=("tcp:${VLESS_PORT}:vless")
+    protocol_enabled hy2    && _items+=("udp:${HY2_PORT}:hy2")
+    protocol_enabled anytls && _items+=("tcp:${ANYTLS_PORT}:anytls")
+    protocol_enabled ss     && _items+=("tcp:${SS_PORT}:ss")
+    protocol_enabled tuic   && _items+=("udp:${TUIC_PORT}:tuic")
+    _items+=("tcp:${SSH_PORT}:ssh")
+    [[ ${MOD_ON[7]:-0} -eq 1 ]] && _items+=("tcp:${FALLBACK_PORT}:fallback")
+    local _it _p _port _name _key
+    for _it in "${_items[@]}"; do
+        IFS=: read -r _p _port _name <<<"$_it"
+        _key="${_p}:${_port}"
+        if [[ -n ${_seen[$_key]:-} ]]; then
+            die "端口冲突：${_seen[$_key]} 与 ${_name} 都配置为 ${_port}/${_p}；同一端口只能给一个服务，请改其中一个"
+        fi
+        _seen[$_key]="$_name"
+    done
+}
+
 # 渲染配置/下发规则前统一复查一遍（防状态文件被手工改坏）
 validate_settings() {
     die_if_no_proxy_family
@@ -1452,6 +1490,7 @@ validate_settings() {
         local a="${HOP_RANGE%%:*}" b="${HOP_RANGE##*:}"
         (( HY2_PORT >= a && HY2_PORT <= b )) && warn "hy2 端口 ${HY2_PORT} 落在跳跃范围 ${HOP_RANGE} 内，建议把监听端口移出该区间"
     fi
+    validate_port_uniqueness
     return 0
 }
 
@@ -3242,6 +3281,13 @@ m_singbox() {
         fi
     fi
     command -v sing-box >/dev/null || die "sing-box 安装失败"
+    # 版本下限：按启用协议/字段判断，不要等到渲染或客户端拒载才发现
+    local _need_ver _have_ver
+    _need_ver="$(singbox_required_version)"
+    _have_ver="$(sing-box version 2>/dev/null | awk '{print $3; exit}')"
+    if [[ $_have_ver =~ ^[0-9] ]] && ! version_ge "$_have_ver" "$_need_ver"; then
+        die "sing-box ${_have_ver} 版本过低：当前启用协议/字段要求 ≥ ${_need_ver}（anytls ≥1.12 / 证书指纹数组 ≥1.13 / hop_interval_max ≥1.14）。请先 apt-get purge sing-box 后重跑，或加 --sb-version 指定版本"
+    fi
     # 装完必须复核版本：--version 由第三方安装脚本解释，脚本退出 0 不代表真的装了指定版本
     # （旧版本脚本可能静默忽略未知参数）。宁可 fail-fast，也不让「锁了 1.13 实装 1.11」的
     # 机器带着版本差继续往下跑配置渲染。
@@ -5356,9 +5402,15 @@ m_summary() {
     # 还会覆盖掉旧部署的正常交付文件 —— 入口直接拦住并指向模块 6。
     # keep 模式放行：keep 本来就不写任何文件、且 warn_incomplete_credentials
     # 已对残缺状态专门提示（state.env 被破坏 + 未明确选择时按 keep 兜底是该有的行为）。
-    if [[ ${MANAGE_ONLY:-0} -ne 1 && ${RERUN_MODE:-} != keep && ( -z ${UUID:-} || -z ${REALITY_PUB:-} \
-          || -z ${SHORT_ID:-} || -z ${HY2_PW:-} || -z ${OBFS_PW:-} ) ]]; then
-        die "缺少节点凭据，无法生成交付文件：本次未执行模块 6 且 ${STATE_FILE} 里也没有可用的凭据（请用 --modules 6,8,9 重新生成）"
+    if [[ ${MANAGE_ONLY:-0} -ne 1 && ${RERUN_MODE:-} != keep ]]; then
+        local _miss=""
+        protocol_enabled vless  && { [[ -n ${UUID:-} && -n ${REALITY_PUB:-} && -n ${SHORT_ID:-} ]] || _miss="vless"; }
+        protocol_enabled hy2    && { [[ -n ${HY2_PW:-} && -n ${OBFS_PW:-} ]] || _miss="${_miss:-hy2}"; }
+        protocol_enabled anytls && { [[ -n ${ANYTLS_PW:-} ]] || _miss="${_miss:-anytls}"; }
+        protocol_enabled ss     && { [[ -n ${SS_PW:-} ]] || _miss="${_miss:-ss}"; }
+        protocol_enabled tuic   && { [[ -n ${TUIC_UUID:-} && -n ${TUIC_PW:-} ]] || _miss="${_miss:-tuic}"; }
+        [[ -z $_miss ]] \
+            || die "缺少节点凭据（${_miss}），无法生成交付文件：本次未执行模块 6 且 ${STATE_FILE} 里也没有可用的凭据（请用 --modules 6,8,9 重新生成）"
     fi
     if [[ ${#NODE_IPS[@]} -eq 0 ]]; then detect_ips; fi
     # 注意：不要在这里给 NODE_NAME 赋 hostname 默认值 ——
@@ -5691,16 +5743,17 @@ ss_link_for() { # <index>
 }
 
 anytls_link_for() { # <index>
-    local i="$1"
-    printf 'anytls://%s@%s:%s/?sni=%s&insecure=1#%s' \
+    local i="$1" verify="insecure=1"
+    [[ -n ${CERT_SHA256:-} ]] && verify="hpkp=${CERT_SHA256}"
+    printf 'anytls://%s@%s:%s/?sni=%s&%s#%s' \
         "$(urlenc "$ANYTLS_PW")" "$(link_host "$(client_host_for "${NODE_IPS[$i]}")")" \
-        "$(client_port_for anytls "${NODE_IPS[$i]}")" "$CERT_CN" \
+        "$(client_port_for anytls "${NODE_IPS[$i]}")" "$CERT_CN" "$verify" \
         "$(urlenc "${T_ANY[$i]}")"
 }
 
 tuic_link_for() { # <index>
     local i="$1"
-    printf 'tuic://%s:%s@%s:%s?congestion_control=bbr&alpn=h3&sni=%s&insecure=1#%s' \
+    printf 'tuic://%s:%s@%s:%s?congestion_control=bbr&udp_relay_mode=native&alpn=h3&sni=%s&insecure=1#%s' \
         "$TUIC_UUID" "$(urlenc "$TUIC_PW")" \
         "$(link_host "$(client_host_for "${NODE_IPS[$i]}")")" \
         "$(client_port_for tuic "${NODE_IPS[$i]}")" "$CERT_CN" "$(urlenc "${T_TUIC[$i]}")"
@@ -5900,16 +5953,24 @@ cmd_doctor() {
     else
         dchk fail "服务端配置不存在（$SB_CONF）" "模块 6/8 未执行或未完成"
     fi
-    if [[ -n $UUID && -n $REALITY_PRIV ]]; then
-        dchk ok "Reality 凭据齐全（UUID / 私钥）"
-    else
-        dchk fail "Reality 凭据缺失（UUID / REALITY_PRIV 为空）" "重跑模块 6 并选「生成新配置」"
+    # 只检查「已启用协议」的凭据：只跑 ss/tuic 的机器不该因 Reality/hy2 为空而报 fail
+    if protocol_enabled vless; then
+        if [[ -n $UUID && -n $REALITY_PRIV ]]; then
+            dchk ok "Reality 凭据齐全（UUID / 私钥）"
+        else
+            dchk fail "Reality 凭据缺失（UUID / REALITY_PRIV 为空）" "重跑模块 6 并选「生成新配置」"
+        fi
     fi
-    if [[ -n $HY2_PW && $HY2_PW != changeme ]]; then
-        dchk ok "hy2 密码已生成"
-    else
-        dchk fail "hy2 密码缺失或仍是占位值" "重跑模块 6 并选「生成新配置」"
+    if protocol_enabled hy2; then
+        if [[ -n $HY2_PW && $HY2_PW != changeme ]]; then
+            dchk ok "hy2 密码已生成"
+        else
+            dchk fail "hy2 密码缺失或仍是占位值" "重跑模块 6 并选「生成新配置」"
+        fi
     fi
+    protocol_enabled anytls && { [[ -n $ANYTLS_PW ]] && dchk ok "AnyTLS 密码已生成" || dchk fail "AnyTLS 密码缺失" "重跑模块 6 并选「生成新配置」"; }
+    protocol_enabled ss && { [[ -n $SS_PW ]] && dchk ok "SS2022 密码已生成" || dchk fail "SS2022 密码缺失" "重跑模块 6 并选「生成新配置」"; }
+    protocol_enabled tuic && { [[ -n $TUIC_UUID && -n $TUIC_PW ]] && dchk ok "TUIC 凭据齐全" || dchk fail "TUIC 凭据缺失（UUID / 密码）" "重跑模块 6 并选「生成新配置」"; }
 
     # ---- 2. 服务状态 ----
     dinfo "[2/7] 服务状态"
@@ -5936,8 +5997,11 @@ cmd_doctor() {
 
     # ---- 4. 监听端口 ----
     dinfo "[4/7] 监听端口"
-    doctor_port_check tcp "$VLESS_PORT" "VLESS-Reality (TCP)"
-    doctor_port_check udp "$HY2_PORT"  "Hysteria2 (UDP)"
+    protocol_enabled vless  && doctor_port_check tcp "$VLESS_PORT" "VLESS-Reality (TCP)"
+    protocol_enabled hy2    && doctor_port_check udp "$HY2_PORT"   "Hysteria2 (UDP)"
+    protocol_enabled anytls && doctor_port_check tcp "$ANYTLS_PORT" "AnyTLS (TCP)"
+    protocol_enabled ss     && doctor_port_check tcp "$SS_PORT"     "SS2022 (TCP)"
+    protocol_enabled tuic   && doctor_port_check udp "$TUIC_PORT"   "TUIC (UDP)"
     if [[ -n $DOMAIN && -s ${SB_DIR}/cert/fullchain.cer ]]; then
         doctor_port_check tcp "$FALLBACK_PORT" "Caddy 回落伪装站 (TCP)"
     fi
@@ -5947,7 +6011,9 @@ cmd_doctor() {
     # ---- 5. 证书与指纹 ----
     dinfo "[5/7] 证书与指纹"
     if command -v openssl >/dev/null 2>&1; then
-        if [[ -s ${SB_DIR}/cert.crt ]]; then
+        if ! protocol_enabled hy2 && ! protocol_enabled anytls && ! protocol_enabled tuic; then
+            dchk warn "未启用 TLS 自签协议（hy2/anytls/tuic），跳过证书检查" "属正常形态"
+        elif [[ -s ${SB_DIR}/cert.crt ]]; then
             local hy2_end
             hy2_end="$(openssl x509 -in "${SB_DIR}/cert.crt" -noout -enddate 2>/dev/null | cut -d= -f2 || true)"
             dchk ok "hy2 自签证书在位" "有效期至 ${hy2_end:-未知}"
@@ -6208,6 +6274,9 @@ cmd_status_json() {
         "\"ports\": $(j_obj '        ' \
             "$(j_lit vless "$VLESS_PORT")" \
             "$(j_lit hy2 "$HY2_PORT")" \
+            "$(j_lit anytls "$ANYTLS_PORT")" \
+            "$(j_lit ss "$SS_PORT")" \
+            "$(j_lit tuic "$TUIC_PORT")" \
             "$(j_lit fallback "$FALLBACK_PORT")" \
             "$(j_kv hop_range "${HOP_RANGE:-}")")" \
         "\"services\": $(j_arr '        ' "${_svc_items[@]}")" \

@@ -675,7 +675,7 @@ chk "m_tcp 归一化旧速率写法" '1' \
 chk "m_tcp 校验 VERSION 后才安装" '1' \
     "$( declare -f m_tcp | grep -qF '无法确认版本' && echo 1 || echo 0 )"
 chk "m_firewall 对只做管理族跳过代理端口" '1' \
-    "$( declare -f m_firewall | grep -qF 'proxy_ok -eq 1' && echo 1 || echo 0 )"
+    "$( declare -f m_firewall | grep -cF 'proxy_ok -eq 1' >/dev/null && echo 1 || echo 0 )"
 chk "m_summary 用代理主地址而非 NODE_IPS[0]" '1' \
     "$( declare -f m_summary | grep -qF 'proxy_primary' && echo 1 || echo 0 )"
 # 单跑模块 9 且无任何凭据时：m_summary 必须拒绝渲染（否则产出凭据空壳交付文件）
@@ -1317,7 +1317,7 @@ chk "客户端出站按协议门控" '5' \
     "$( declare -f render_client_outbounds | grep -c 'protocol_enabled' )"
 chk "防火墙按协议门控" '11' \
     "$( declare -f m_firewall | grep -c 'protocol_enabled' )"
-chk "摘要节点段按协议门控" '10' \
+chk "摘要节点段按协议门控" '15' \
     "$( declare -f m_summary | grep -c 'protocol_enabled' )"
 
 echo "=========== T40 交互式功能向导 ==========="
@@ -1587,6 +1587,40 @@ chk "NAT + --ips 不改对外地址" '1.2.3.4' \
         detect_ips >/dev/null 2>&1; printf '%s' "${NODE_IPS[0]:-}" )"
 chk "非 NAT + --ips 不写 BIND_MAP" '' \
     "$( NAT_ACTIVE=0; IP_LIST='1.2.3.4'; detect_ips >/dev/null 2>&1; printf '%s' "${BIND_MAP[1.2.3.4]:-}" )"
+
+echo "=========== T56 协议正确性补丁 ==========="
+# 端口唯一性：两个启用协议同端口必须在写配置前拦住（check 不做 bind）
+chk "vless 与 anytls 同端口被拒" '1' \
+    "$( PROTOCOLS='vless,anytls'; VLESS_PORT=443; ANYTLS_PORT=443; HY2_PORT=16407; SS_PORT=8445; TUIC_PORT=8446; SSH_PORT=22; FALLBACK_PORT=8443; MOD_ON=(1 1 1 1 1 1 1 1 1 1); \
+        ( validate_port_uniqueness ) >/dev/null 2>&1; [[ $? -ne 0 ]] && echo 1 || echo 0 )"
+chk "不同端口放行" '0' \
+    "$( PROTOCOLS='vless,anytls'; VLESS_PORT=443; ANYTLS_PORT=8444; HY2_PORT=16407; SS_PORT=8445; TUIC_PORT=8446; SSH_PORT=22; FALLBACK_PORT=8443; MOD_ON=(1 1 1 1 1 1 1 1 1 1); \
+        ( validate_port_uniqueness ) >/dev/null 2>&1; echo $? )"
+chk "SSH 与代理同端口被拒" '1' \
+    "$( PROTOCOLS='vless'; VLESS_PORT=51736; ANYTLS_PORT=8444; HY2_PORT=16407; SS_PORT=8445; TUIC_PORT=8446; SSH_PORT=51736; FALLBACK_PORT=8443; MOD_ON=(1 1 1 1 1 1 1 1 1 1); \
+        ( validate_port_uniqueness ) >/dev/null 2>&1; [[ $? -ne 0 ]] && echo 1 || echo 0 )"
+# 版本比较：必须按数值而非字符串（1.9.0 字符串比 1.12.0 大）
+chk "version_ge 1.14.8 >= 1.13.0" '1' "$( version_ge 1.14.8 1.13.0 && echo 1 || echo 0 )"
+chk "version_ge 1.9.0 < 1.12.0" '0' "$( version_ge 1.9.0 1.12.0 && echo 1 || echo 0 )"
+chk "anytls 要求 >=1.12" '1.12.0' "$( PROTOCOLS='anytls'; HOP_RANGE=''; singbox_required_version )"
+# 客户端字段（指纹数组 1.13 / hop_interval_max 1.14）不得抬高服务端下限
+chk "hy2 不因客户端字段抬高服务端下限" '1.0.0' "$( PROTOCOLS='hy2'; HOP_RANGE=''; singbox_required_version )"
+chk "端口跳跃不抬高服务端下限" '1.0.0' "$( PROTOCOLS='hy2'; HOP_RANGE='30000:50000'; singbox_required_version )"
+# 链接字段：anytls 有指纹走 hpkp；tuic 明确 udp_relay_mode
+chk "anytls 链接用 hpkp" '1' \
+    "$( CERT_SHA256='abc123'; CERT_CN='bing.com'; NODE_IPS=('1.2.3.4'); T_ANY=('n1'); ANYTLS_PW='p'; CLIENT_DOMAIN=''; CLIENT_DOMAIN_V4=''; CLIENT_DOMAIN_V6=''; FORCE_IP=1; NAT_ACTIVE=0; \
+        anytls_link_for 0 | grep -c 'hpkp=abc123' )"
+chk "tuic 链接带 udp_relay_mode" '1' \
+    "$( CERT_CN='bing.com'; NODE_IPS=('1.2.3.4'); T_TUIC=('n1'); TUIC_UUID='u'; TUIC_PW='p'; CLIENT_DOMAIN=''; CLIENT_DOMAIN_V4=''; CLIENT_DOMAIN_V6=''; FORCE_IP=1; NAT_ACTIVE=0; \
+        tuic_link_for 0 | grep -c 'udp_relay_mode=native' )"
+# doctor/status 按协议门控：只跑 ss/tuic 的机器不应因 Reality/hy2 为空报 fail
+# 5 处凭据 + 5 处端口 + 1 处证书检查，共 11 处协议门控
+chk "doctor 检查按协议门控" '11' \
+    "$( declare -f cmd_doctor | grep -c 'protocol_enabled vless\|protocol_enabled hy2\|protocol_enabled anytls\|protocol_enabled ss\|protocol_enabled tuic' )"
+chk "status JSON 端口含新协议" '3' \
+    "$( declare -f cmd_status_json | grep -o 'j_lit anytls\|j_lit ss\|j_lit tuic' | wc -l | tr -d ' ' )"
+chk "模块9 凭据守卫按协议判断" '1' \
+    "$( declare -f m_summary | grep -c '缺少节点凭据（\${_miss}）' )"
 
 echo
 echo "================================================"
