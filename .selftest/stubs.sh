@@ -32,6 +32,10 @@ for c in systemctl apt-get apt dpkg iptables ip6tables iptables-save ip6tables-s
          fallocate mkswap swapon gpg chown hostname ip tc qrencode journalctl; do mk_stub "$c"; done
 # fuser 返回 1 表示无进程占用锁（Debian 上未锁时的行为）
 printf '#!/usr/bin/env bash\nexit 1\n' > "$T/bin/fuser"; chmod +x "$T/bin/fuser"
+# debconf-set-selections 在真实系统里会读完 stdin 的 "key value" 行再退出。
+# 通用桩直接 exit 0 不读输入：Linux 上 `echo ... | debconf-set-selections` 会在
+# pipefail 下偶发 SIGPIPE(141)（写端还没写完读端已退出），表现为随机假红。
+printf '#!/usr/bin/env bash\ncat >/dev/null\nexit 0\n' > "$T/bin/debconf-set-selections"; chmod +x "$T/bin/debconf-set-selections"
 
 # ip 桩：模拟双栈多 IP（含一个应被过滤的 temporary 隐私地址）
 # 注意：桩地址必须用「可全球路由」的段。脚本会连带排除私网/CGNAT/

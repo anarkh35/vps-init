@@ -96,7 +96,7 @@ expect "v6 server 无方括号" '2001:db8::1' "$(jq_py '[o for o in d["outbounds
 expect "selector 默认指向首个 vless" 'T v4-vl' "$(jq_py 'd["outbounds"][0]["default"]')"
 
 echo "=========== R8 客户端：跳跃间隔字段 ==========="
-run --print-outbounds --ips 1.2.3.4
+run --print-outbounds --ips 1.2.3.4 --hop
 expect "server_ports 区间" "['30000:50000']" "$(jq_py '[o for o in d["outbounds"] if o.get("type")=="hysteria2"][0]["server_ports"]')"
 expect "hop_interval" '15s' "$(jq_py '[o for o in d["outbounds"] if o.get("type")=="hysteria2"][0]["hop_interval"]')"
 expect "hop_interval_max" '30s' "$(jq_py '[o for o in d["outbounds"] if o.get("type")=="hysteria2"][0]["hop_interval_max"]')"
@@ -177,7 +177,7 @@ expect "selector default 指向已定义 tag" 'ok' "$(dchk default)"
 
 echo
 echo "=========== R13 NAT：v4 走外部端口、v6 直连走内部端口 ==========="
-run --print-outbounds --ips 1.2.3.4,2001:db8::1 --nat --nat-map 'vless=30443,hy2=30444,ssh=30022'
+run --print-outbounds --ips 1.2.3.4,2001:db8::1 --nat --nat-map 'vless=30443,hy2=30444,ssh=30022' --hop-range 30000:50000
 expect "退出码 0" '0' "$RC"
 expect "输出为合法 JSON" 'yes' "$(is_json)"
 expect "v4 vless 用外部端口 30443" '30443' \
@@ -195,7 +195,7 @@ expect "离线渲染 stdout 无日志污染" '0' \
 
 echo
 echo "=========== R14 非 NAT 对照：端口与跳跃完全不受影响 ==========="
-run --print-outbounds --ips 1.2.3.4,2001:db8::1
+run --print-outbounds --ips 1.2.3.4,2001:db8::1 --hop
 expect "v4 vless 端口=默认 443" '443' \
     "$(jq_py '[o for o in d["outbounds"] if o.get("tag","").endswith("v4-vl")][0]["server_port"]')"
 expect "v6 vless 端口=默认 443" '443' \
@@ -205,7 +205,7 @@ expect "hy2 仍保留 server_ports" "['30000:50000']" \
 
 echo
 echo "=========== R15 NAT 内外同号：直接把外部端口传给服务端口 ==========="
-run --print-outbounds --ips 1.2.3.4 --nat --vless-port 20001 --hy2-port 20002 --nat-ports 20000:20020
+run --print-outbounds --ips 1.2.3.4 --nat --vless-port 20001 --hy2-port 20002 --nat-ports 20000:20020 --hop-range 30000:50000
 expect "vless 端口=20001" '20001' \
     "$(jq_py '[o for o in d["outbounds"] if o.get("type")=="vless"][0]["server_port"]')"
 expect "hy2 端口=20002" '20002' \
@@ -215,7 +215,7 @@ expect "跳跃已关闭" 'absent' \
 
 echo
 echo "=========== R16 --no-nat 覆盖显式映射 ==========="
-run --print-outbounds --ips 1.2.3.4 --nat-map 'vless=30443' --no-nat
+run --print-outbounds --ips 1.2.3.4 --nat-map 'vless=30443' --no-nat --hop
 expect "客户端端口仍为 443" '443' \
     "$(jq_py '[o for o in d["outbounds"] if o.get("type")=="vless"][0]["server_port"]')"
 expect "跳跃仍启用" "['30000:50000']" \
@@ -239,7 +239,7 @@ expect "未知协议 → 非 0 退出" '1' "$([[ $RC -ne 0 ]] && echo 1 || echo 
 echo
 echo "=========== R18 v6 全开放 + v4 少量端口：按地址族分配跳跃 ==========="
 run --print-outbounds --ips 1.2.3.4,2001:db8::1 --nat --nat-v6-open \
-    --nat-ports 30022,30443,30444 --nat-map 'vless=30443,hy2=30444,ssh=30022'
+    --nat-ports 30022,30443,30444 --nat-map 'vless=30443,hy2=30444,ssh=30022' --hop-range 30000:50000
 expect "退出码 0" '0' "$RC"
 expect "合法 JSON" 'yes' "$(is_json)"
 expect "节点数 4" '4' "$(jq_py 'len(d["outbounds"])-1')"
@@ -267,7 +267,7 @@ expect "离线渲染 stdout 无日志污染" '0' \
 echo
 echo "=========== R19 v4 只有一个端口：--nat-v4-services 只留 vless ==========="
 run --print-outbounds --ips 1.2.3.4,2001:db8::1 --nat --nat-v6-open \
-    --nat-v4-services vless --nat-ports 30022,30443 --nat-map 'vless=30443,ssh=30022'
+    --nat-v4-services vless --nat-ports 30022,30443 --nat-map 'vless=30443,ssh=30022' --hop-range 30000:50000
 expect "退出码 0" '0' "$RC"
 expect "合法 JSON" 'yes' "$(is_json)"
 expect "节点数 3" '3' "$(jq_py 'len(d["outbounds"])-1')"
@@ -309,7 +309,7 @@ expect "selector 列表与实际节点一致" 'True' \
 echo
 echo "=========== R22 v4 全开放 + v6 受限（新组合） ==========="
 run --print-outbounds --ips 1.2.3.4,2001:db8::1 --nat --nat-v4-open \
-    --nat-v6-ports 31443,31444 --nat-v6-map 'vless=31443,hy2=31444'
+    --nat-v6-ports 31443,31444 --nat-v6-map 'vless=31443,hy2=31444' --hop-range 30000:50000
 expect "退出码 0" '0' "$RC"
 expect "合法 JSON" 'yes' "$(is_json)"
 expect "节点数 4" '4' "$(jq_py 'len(d["outbounds"])-1')"
@@ -330,7 +330,7 @@ echo
 echo "=========== R23 两族都受限，各自独立端口映射 ==========="
 run --print-outbounds --ips 1.2.3.4,2001:db8::1 --nat \
     --nat-ports 30443,30444 --nat-map 'vless=30443,hy2=30444' \
-    --nat-v6-ports 31443,31444 --nat-v6-map 'vless=31443,hy2=31444'
+    --nat-v6-ports 31443,31444 --nat-v6-map 'vless=31443,hy2=31444' --hop-range 30000:50000
 expect "退出码 0" '0' "$RC"
 expect "合法 JSON" 'yes' "$(is_json)"
 expect "两族都受限 → 无节点使用跳跃段" '0' \
@@ -346,7 +346,7 @@ expect "v6 hy2 31444" '31444' \
 
 echo
 echo "=========== R24 两族都全开放 → 完全按原配置 ==========="
-run --print-outbounds --ips 1.2.3.4,2001:db8::1 --nat-v4-open --nat-v6-open
+run --print-outbounds --ips 1.2.3.4,2001:db8::1 --nat-v4-open --nat-v6-open --hop-range 30000:50000
 expect "退出码 0" '0' "$RC"
 expect "合法 JSON" 'yes' "$(is_json)"
 expect "节点数 4" '4' "$(jq_py 'len(d["outbounds"])-1')"
@@ -368,7 +368,7 @@ echo
 echo "=========== R26 v4 单端口只够 SSH（ssh-only）+ v6 全开放 ==========="
 run --print-outbounds --ips 1.2.3.4,2001:db8::1 --nat \
     --nat-ports 30022 --nat-map 'ssh=30022' \
-    --nat-v4-services ssh-only --nat-v6-open
+    --nat-v4-services ssh-only --nat-v6-open --hop-range 30000:50000
 expect "退出码 0" '0' "$RC"
 expect "合法 JSON" 'yes' "$(is_json)"
 expect "节点数 2（只剩 v6）" '2' "$(jq_py 'len(d["outbounds"])-1')"
@@ -385,7 +385,7 @@ expect "selector 列表与实际节点一致" '2' "$(jq_py 'len(d["outbounds"][0
 echo
 echo "=========== R27 v6 单端口只够 SSH + v4 全开放（对称） ==========="
 run --print-outbounds --ips 1.2.3.4,2001:db8::1 --nat \
-    --nat-v4-open --nat-v6-services ssh-only
+    --nat-v4-open --nat-v6-services ssh-only --hop-range 30000:50000
 expect "退出码 0" '0' "$RC"
 expect "节点数 2（只剩 v4）" '2' "$(jq_py 'len(d["outbounds"])-1')"
 expect "没有任何 v6 节点" '0' \
@@ -430,7 +430,7 @@ expect "不加 --manage-only 的正常场景不受影响" '4' "$(jq_py 'len(d["o
 
 echo "=========== R30 v4 只做 SSH(20017) + v6 全开放 ==========="
 run --print-outbounds --ips 1.2.3.4,2001:db8::1 --nat \
-    --nat-ports 20017 --nat-map 'ssh=20017' --nat-v4-services ssh-only --nat-v6-open
+    --nat-ports 20017 --nat-map 'ssh=20017' --nat-v4-services ssh-only --nat-v6-open --hop-range 30000:50000
 expect "只生成 2 个代理节点" '2' "$(jq_py 'len(d["outbounds"])-1')"
 expect "无任何 v4 节点" '0' \
     "$(jq_py 'len([o for o in d["outbounds"] if "v4-" in o.get("tag","")])')"
@@ -695,6 +695,28 @@ run --print-config --ips 1.2.3.4 --tcp-bw 0100
 expect "tcp-bw 前导零被拒绝（rc=1）" '1' "$RC"
 run --print-config --ips 1.2.3.4 --tcp-bw 1000
 expect "tcp-bw 正整数放行（rc=0）" '0' "$RC"
+
+echo
+echo "=========== R42 端口跳跃默认关闭（备选开启） ==========="
+# 默认：hy2 单端口，不写 server_ports / hop_interval / hop_interval_max
+run --print-outbounds --ips 1.2.3.4
+expect "默认退出码 0" '0' "$RC"
+expect "默认 hy2 用 server_port" '16407' "$(jq_py '[o for o in d["outbounds"] if o["type"]=="hysteria2"][0]["server_port"]')"
+expect "默认不含 server_ports" 'absent' "$(jq_py '"absent" if "server_ports" not in [o for o in d["outbounds"] if o["type"]=="hysteria2"][0] else "present"')"
+expect "默认不含 hop_interval" 'absent' "$(jq_py '"absent" if "hop_interval" not in [o for o in d["outbounds"] if o["type"]=="hysteria2"][0] else "present"')"
+expect "默认不含 hop_interval_max" 'absent' "$(jq_py '"absent" if "hop_interval_max" not in [o for o in d["outbounds"] if o["type"]=="hysteria2"][0] else "present"')"
+# --hop 显式开启默认区间
+run --print-outbounds --ips 1.2.3.4 --hop
+expect "--hop 启用默认区间" "['30000:50000']" "$(jq_py '[o for o in d["outbounds"] if o["type"]=="hysteria2"][0]["server_ports"]')"
+expect "--hop 启用后带 hop_interval_max" '30s' "$(jq_py '[o for o in d["outbounds"] if o["type"]=="hysteria2"][0]["hop_interval_max"]')"
+# --hop-range 自定义
+run --print-outbounds --ips 1.2.3.4 --hop-range 28000:29000
+expect "--hop-range 自定义区间" "['28000:29000']" "$(jq_py '[o for o in d["outbounds"] if o["type"]=="hysteria2"][0]["server_ports"]')"
+# status --json 反映开关
+run --status --json
+expect "status --json 默认 hop_range 为空" '' "$(jq_py 'd["ports"].get("hop_range","")')"
+run --status --json --hop
+expect "status --json --hop 显示区间" '30000:50000' "$(jq_py 'd["ports"].get("hop_range","")')"
 
 echo
 echo "================================================"

@@ -627,7 +627,7 @@ chk "MANAGE_ONLY=1 时仍保住 NAT 机现有 SSH 端口" '22' \
 chk "nat_port_report 对 ssh-only 族只列 SSH" '1' \
     "$( NAT_ACTIVE=1; NAT_V4_OPEN=0; NAT_V6_OPEN=1; NAT_PORTS='30022'; NAT_V4_SERVICES='ssh-only'; \
         NAT_EXT=(); NAT_EXT6=(); VLESS_PORT=443; HY2_PORT=16407; FALLBACK_PORT=8443; SSH_PORT=30022; \
-        nat_port_report 2>/dev/null | grep -q '唯一需要转发的端口' && echo 1 || echo 0 )"
+        nat_port_report 2>/dev/null | grep -c '唯一需要转发的端口' )"
 
 echo "=========== T20 分族 SSH 端口 / 机房识别 / tcpfit ==========="
 chk "v4 受限 SSH 外部端口与 v6 内部端口不同" '20017/51736' \
@@ -1325,7 +1325,7 @@ chk "功能向导存在且仅在 tty 下触发" '2' \
     "$( declare -f interactive_feature_wizard | grep -c 'stdin_is_tty\|ASSUME_YES' )"
 chk "向导在 NAT 向导之前调用" '1' \
     "$( declare -f main | grep -c 'interactive_feature_wizard' )"
-chk "协议可选 vless/hy2" '5' \
+chk "协议可选 vless/hy2" '6' \
     "$( declare -f interactive_feature_wizard | grep -cE 'vless|hy2' )"
 chk "tcpfit 可选一键调优" '1' \
     "$( declare -f interactive_feature_wizard | grep -c 'TCPFIT_APPLY=oneclick' )"
@@ -1351,7 +1351,7 @@ collect_local_addrs() { printf "%s\n" 10.0.0.5; }; detect_ips >/dev/null 2>&1
 printf %s "${#BIND_MAP[@]}"' _ "$SELF/../vps-init.sh" )"
 
 echo "=========== T42 AnyTLS 协议 ==========="
-chk "AnyTLS 进入协议白名单" '6' \
+chk "AnyTLS 进入协议白名单" '7' \
     "$( grep -c 'vless|hy2|anytls' "$SELF/../vps-init.sh" )"
 chk "AnyTLS 服务端入站" '1' \
     "$( grep -c '^json_anytls_inbound()' "$SELF/../vps-init.sh" )"
@@ -1391,7 +1391,7 @@ chk "doctor 报告残留 DNAT" '1' \
     "$( declare -f cmd_doctor | grep -c '发现残留端口跳跃 DNAT' )"
 
 echo "=========== T45 Shadowsocks 2022 ==========="
-chk "SS2022 进入协议白名单" '6' \
+chk "SS2022 进入协议白名单" '7' \
     "$( grep -c 'vless|hy2|anytls|ss' "$SELF/../vps-init.sh" )"
 chk "SS2022 服务端入站" '1' \
     "$( grep -c '^json_ss_inbound()' "$SELF/../vps-init.sh" )"
@@ -1411,7 +1411,7 @@ chk "四协议同时渲染" '4' \
     "$( bash "$SELF/../vps-init.sh" --print-outbounds --ips 1.2.3.4 --protocols vless,hy2,anytls,ss 2>/dev/null | grep -o '"type": "[a-z0-9-]*"' | grep -cE 'vless|hysteria2|anytls|shadowsocks' )"
 
 echo "=========== T46 TUIC ==========="
-chk "TUIC 进入协议白名单" '6' \
+chk "TUIC 进入协议白名单" '7' \
     "$( grep -c 'vless|hy2|anytls|ss|tuic' "$SELF/../vps-init.sh" )"
 chk "TUIC 服务端入站" '1' \
     "$( grep -c '^json_tuic_inbound()' "$SELF/../vps-init.sh" )"
@@ -1621,6 +1621,106 @@ chk "status JSON 端口含新协议" '3' \
     "$( declare -f cmd_status_json | grep -o 'j_lit anytls\|j_lit ss\|j_lit tuic' | wc -l | tr -d ' ' )"
 chk "模块9 凭据守卫按协议判断" '1' \
     "$( declare -f m_summary | grep -c '缺少节点凭据（\${_miss}）' )"
+
+echo "=========== T57 端口跳跃默认关闭 / 备选开启 ==========="
+chk "默认值为空（默认关闭）" '1' \
+    "$( grep -c 'HOP_RANGE="${HOP_RANGE:-}"' "$SELF/../vps-init.sh" )"
+chk "--hop 开启默认区间" '30000:50000' \
+    "$( bash -c 'source "$1" >/dev/null 2>&1; parse_cli_args --print-outbounds --hop >/dev/null 2>&1; printf "%s" "$HOP_RANGE"' _ "$SELF/../vps-init.sh" )"
+chk "--hop-range 自定义区间" '28000:29000' \
+    "$( bash -c 'source "$1" >/dev/null 2>&1; parse_cli_args --print-outbounds --hop-range 28000:29000 >/dev/null 2>&1; printf "%s" "$HOP_RANGE"' _ "$SELF/../vps-init.sh" )"
+chk "--no-hop 关闭" '' \
+    "$( bash -c 'source "$1" >/dev/null 2>&1; parse_cli_args --print-outbounds --hop --no-hop >/dev/null 2>&1; printf "%s" "$HOP_RANGE"' _ "$SELF/../vps-init.sh" )"
+chk "--hop 也会记为命令行显式指定" '1'     "$( bash -c 'source "$1" >/dev/null 2>&1; parse_cli_args --print-outbounds --hop >/dev/null 2>&1; printf "%s" "${CLI_SET[HOP_RANGE]:-0}"' _ "$SELF/../vps-init.sh" )"
+chk "防火墙声明关闭时不开放整段 UDP / 不 DNAT" '1' \
+    "$( declare -f m_firewall | grep -c '端口跳跃未启用（默认）' )"
+chk "防火墙仅在 HOP_RANGE 非空时放行与 DNAT" '2' \
+    "$( declare -f m_firewall | grep -c '\-n \$HOP_RANGE && \$hop_fw -eq 1' )"
+chk "交互向导询问端口跳跃（默认否）" '1' \
+    "$( declare -f interactive_feature_wizard | grep -c 'Hysteria2 端口跳跃（整段 UDP 放行 + DNAT；默认关闭）？" n' )"
+chk "TUI 提供端口跳跃面板" '1' \
+    "$( declare -f run_tui | grep -c 'tui_hop' )"
+chk "TUI 端口跳跃面板三选项（开/自定义/关）" '3' \
+    "$( declare -f tui_hop | grep -cE '_tui_apply_hop --hop-range|_tui_apply_hop --no-hop' )"
+chk "TUI 应用时同步模块 3/8/9 且不轮换凭据" '1' \
+    "$( declare -f _tui_apply_hop | grep -c -- '--modules 3,8,9 --config-mode new' )"
+chk "帮助列出 --hop 并写明默认关闭" '2' \
+    "$( grep -cE '^  --hop |--hop-range A:B.*默认关闭' "$SELF/../vps-init.sh" )"
+chk "文档写明端口跳跃默认关闭" '3' \
+    "$( grep -c '端口跳跃默认关闭' "$SELF/../overview.md" )"
+# 文档不再残留「开全开放族就默认带跳跃段」的旧表述
+chk "文档无「默认端口 + 跳跃」旧表述" '0' \
+    "$( grep -c '默认端口 + 跳跃' "$SELF/../overview.md" )"
+# 未启用 hy2 时向导不问跳跃（避免无意义的提问）
+chk "向导仅在启用 hy2 时询问端口跳跃" '1' \
+    "$( declare -f interactive_feature_wizard | grep -c 'if ! protocol_enabled hy2' )"
+# TUI 面板：未启用 hy2 时给出提示
+chk "TUI 跳跃面板提示未启用 hy2 不生效" '1' \
+    "$( declare -f tui_hop | grep -c '开启跳跃不会生效' )"
+# TUI 应用后按退出码如实提示，不谎报已应用
+chk "TUI 应用跳跃失败时提示未完成" '2' \
+    "$( declare -f _tui_apply_hop | grep -cE '端口跳跃设置未完成|端口跳跃设置已应用' )"
+chk "TUI 应用跳跃检查子脚本退出码" '1' \
+    "$( declare -f _tui_apply_hop | grep -c '|| rc=\$?' )"
+
+echo "=========== T58 多协议清理 / 状态 / 体检覆盖 ==========="
+# 模块 3 按 protocol_enabled 逐协议放行，卸载必须对称删干净（否则卸载后端口仍敞开）
+chk "卸载清理 anytls 端口放行" '1' \
+    "$( declare -f cmd_uninstall | grep -cF 'dport "$ANYTLS_PORT" -j ACCEPT' )"
+chk "卸载清理 ss 端口放行（tcp+udp）" '2' \
+    "$( declare -f cmd_uninstall | grep -cF 'dport "$SS_PORT" -j ACCEPT' )"
+chk "卸载清理 tuic 端口放行" '1' \
+    "$( declare -f cmd_uninstall | grep -cF 'dport "$TUIC_PORT" -j ACCEPT' )"
+chk "卸载预告列出新协议端口" '1' \
+    "$( declare -f cmd_uninstall | grep -cF 'anytls / ss / tuic' )"
+# --status 展示新协议端口与协议清单，监听端口过滤也含它们
+chk "show_status 状态键含新协议端口" '1' \
+    "$( declare -f show_status | grep -cF 'ANYTLS_PORT|SS_PORT|TUIC_PORT' )"
+chk "show_status 展示协议清单" '1' \
+    "$( declare -f show_status | grep -cF '(PROTOCOLS|SSH_PORT' )"
+chk "show_status 监听过滤含新协议端口" '1' \
+    "$( declare -f show_status | grep -cF '|${ANYTLS_PORT}|${SS_PORT}|${TUIC_PORT}|' )"
+# doctor 残留整段 DNAT 要查 v4 / v6 两族（此前只查 v4）
+chk "doctor 残留 DNAT 检查覆盖两族" '1' \
+    "$( declare -f cmd_doctor | grep -cF 'for _stale_fam in 4 6' )"
+chk "doctor 残留 v6 使用已捕获规则集" '1' \
+    "$( declare -f cmd_doctor | grep -cF '_stale_src="$_nat6"' )"
+
+echo "=========== T59 NAT 校验文案与共用端口告警（新协议） ==========="
+# 共用外部端口告警必须覆盖新协议：此前循环只有 vless/hy2/ssh/fallback
+chk "anytls 与 vless 共用外部端口会告警" '1' \
+    "$( parse_nat_map 'anytls=30443,vless=30443' 2>&1 | grep -c '共用' )"
+chk "共用端口告警循环含新协议" '1' \
+    "$( declare -f warn_shared_ext_ports | grep -cF 'for kk in vless hy2 anytls ss tuic ssh fallback' )"
+chk "--nat-map 错误文案列出新协议" '2' \
+    "$( grep -cF '只支持 vless / hy2 / anytls / ss / tuic / ssh / fallback' "$SELF/../vps-init.sh" )"
+chk "--nat-services 错误文案列出新协议" '2' \
+    "$( grep -cF '只支持 vless / hy2 / anytls / ss / tuic / ssh-only' "$SELF/../vps-init.sh" )"
+chk "无旧的 nat-map 支持列表残留" '0' \
+    "$( grep -cF '只支持 vless / hy2 / ssh / fallback' "$SELF/../vps-init.sh" )"
+chk "无旧的 nat-services 支持列表残留" '0' \
+    "$( grep -cF '只支持 vless / hy2 / ssh-only' "$SELF/../vps-init.sh" )"
+
+echo "=========== T60 NAT 向导多协议一致性 ==========="
+# 向导只保留一个协议时，候选必须来自当前启用的协议（写死 vless/hy2 在多协议机型上会生成空节点）
+chk "向导单协议候选按启用协议生成" '1' \
+    "$( declare -f interactive_nat_wizard | grep -cF 'for _pk in vless hy2 anytls ss tuic;' )"
+chk "不再写死「只保留 vless 还是 hy2」" '0' \
+    "$( grep -cF '只保留 vless 还是 hy2' "$SELF/../vps-init.sh" )"
+chk "向导不为未启用的代理协议问端口" '1' \
+    "$( declare -f interactive_nat_wizard | grep -cF 'protocol_enabled "$k" || continue' )"
+chk "帮助列出 nat-services 全部协议" '1' \
+    "$( grep -cF 'vless / hy2 / anytls / ss / tuic 任一或组合' "$SELF/../vps-init.sh" )"
+chk "文档列出 nat-services 全部协议" '1' \
+    "$( grep -cF '`vless` / `hy2` / `anytls` / `ss` / `tuic` 任一或逗号组合' "$SELF/../overview.md" )"
+
+echo "=========== T61 沙箱桩 Linux 可移植性 ==========="
+# debconf 桩必须消费 stdin：否则 `echo | debconf-set-selections` 在 Linux + pipefail 下
+# 会偶发 SIGPIPE(141)，verify 层出现随机假红（vmiss4 真机实测复现，约 1/20 次）
+chk "debconf 桩被显式覆盖消费 stdin" '1' \
+    "$( grep -cF 'bin/debconf-set-selections' "$SELF/stubs.sh" )"
+chk "debconf 覆盖桩带 cat >/dev/null" '1' \
+    "$( grep -cF 'cat >/dev/null\nexit 0' "$SELF/stubs.sh" )"
 
 echo
 echo "================================================"

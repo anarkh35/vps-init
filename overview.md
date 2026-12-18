@@ -136,7 +136,7 @@ bash vps-init.sh --nat --nat-v6-open \
 
 - `fail2ban` / `sshd_config` / 端口监听自检始终用**内部端口**；摘要里的外部端口只用于客户端连接。
 - 防火墙**按族放行**：只做管理的族只放行 SSH 内部端口 + 该族外部映射端口，
-  不下发 vless / hy2 / fallback / 80 / 端口跳跃规则；全开放族照常放行。
+  不下发代理端口（vless / hy2 / anytls / ss / tuic / fallback）/ 80 / 端口跳跃规则；全开放族照常放行。
 - 面板必须把外部端口转到内部 `SSH_PORT`（TCP）。若面板是**内外同号**转发，
   请把 `--ssh-port` 设成那个外部端口，否则 sshd 没监听该端口会连不上。
 - 客户端代理端口、链接、二维码都只按「实际跑代理的族」生成，不会给只做管理的 v4
@@ -220,8 +220,8 @@ Reality 回落站的 8443 端口会开一个网页站点 —— **仅在本地�
 | 你选的 | 脚本怎么做 |
 |---|---|
 | 该族「不开启端口转发映射」 | **该族彻底只做管理**：不生成任何代理节点，外部端口只供 SSH 登录（等价 `--nat-v4-services ssh-only` / `--nat-v6-services ssh-only`） |
-| 该族「端口全开放」 | **按原配置**：默认服务端口 + `HOP_RANGE` 端口跳跃，不套任何固定端口 |
-| 该族「只开放固定端口」 | 交互式添加端口范围 / 离散端口（可多次添加），再逐个给 vless / hy2 / fallback / ssh 选外部端口；端口太少时还能只保留一个协议的节点 |
+| 该族「端口全开放」 | **按原配置**：默认服务端口，不套任何固定端口（端口跳跃默认关闭；开启 `--hop` 后才加 `HOP_RANGE` 跳跃段） |
+| 该族「只开放固定端口」 | 交互式添加端口范围 / 离散端口（可多次添加），再为已启用的代理协议与 fallback / ssh 逐个选外部端口；端口太少时还能只保留当前已启用协议中的一个节点 |
 
 向导每项回车即用默认值（v4 依据自动检测，v6 默认全开放）；结果写入 `state.env`，重跑沿用。
 重跑时默认保留已保存的配置，想改加 `--nat-wizard`，不想被问加 `--no-nat-wizard`。
@@ -281,9 +281,9 @@ bash vps-init.sh --no-manage-only --nat-wizard
 
 | 行为 | 说明 |
 |---|---|
-| 自动关闭端口跳跃 | 只有 **v4 与 v6 都受限** 才关闭（默认 `30000:50000` 要两万个 UDP 端口）；任一族全开放就保留，但跳跃只发给全开放族。显式给 `--hop-range` 时保留并告警 |
+| 端口跳跃（默认关闭） | **默认不开启**，客户端只用 hy2 单端口，防火墙不开放整段 UDP、不做 DNAT。显式 `--hop` / `--hop-range` 开启后：只有 **v4 与 v6 都受限** 才自动关闭；任一族全开放就保留，但跳跃只发给全开放族 |
 | 保持现有 SSH 端口 | 模块 2 不再改成 51736 —— 改成没映射的端口会**永久锁死登录**；要改就显式 `--ssh-port` 并先在面板映射。交互模式下若把端口改成别的值，会先要求确认面板已完成转发才执行；`--yes` 非交互下自动回退现有端口 |
-| 打印端口清单 | 交付摘要与 `--status` **分族**列出 vless / hy2 / fallback / ssh 的内外端口，照着去面板配置转发 |
+| 打印端口清单 | 交付摘要与 `--status` **分族**列出 vless / hy2 / anytls / ss / tuic / fallback / ssh 的内外端口，照着去面板配置转发 |
 | 端口不足时少生成节点 | `--nat-v4-services` / `--nat-v6-services` 可让对应族只保留一个协议的客户端节点；`ssh-only` 让该族完全不出代理节点（单端口被 SSH 独占，见下文） |
 
 端口怎么给，取决于服务商的映射方式：
@@ -331,7 +331,9 @@ bash vps-init.sh --nat --nat-v6-open --nat-v4-services vless \
 | 地址族 | vless 端口 | hy2 端口 | 端口跳跃 |
 |---|---|---|---|
 | v4（受限） | `--nat-map` 的外部端口 | `--nat-map` 的外部端口，单端口 | **不启用**，不会把两万个没转发的端口写给客户端 |
-| v6（直连全开放） | 服务端 `VLESS_PORT` | 服务端 `HY2_PORT` + `server_ports` 跳跃段 | 保留 `HOP_RANGE`，分享链接带 `mport` |
+| v6（直连全开放） | 服务端 `VLESS_PORT` | 服务端 `HY2_PORT`（默认单端口；加 `--hop` 后带 `server_ports` 跳跃段） | 默认关闭；开启 `--hop` 后保留 `HOP_RANGE`，分享链接带 `mport` |
+
+> 上面两条示例命令都没开端口跳跃（默认关闭，客户端只用 hy2 单端口）。要在全开放族上启用，加 `--hop`（默认区间 `30000:50000`）或 `--hop-range A:B`；防火墙的整段 UDP 放行与 DNAT 只下到被声明全开放的那一族。
 
 反过来也支持 —— **v4 全开放、v6 只给少量端口**（少见，但有些机型 IPv6 也走宿主转发）：
 
@@ -341,14 +343,15 @@ bash vps-init.sh --nat --nat-v4-open \
     --nat-v6-map "vless=31443,hy2=31444,ssh=31022"
 ```
 
-此时 v4 节点按原配置（内部端口 + 跳跃段），v6 节点走自己的外部端口、不跳跃；
-防火墙的跳跃段放行与 DNAT 只下到 `iptables`（v4 侧）。
+此时 v4 节点按原配置（内部端口；默认不跳跃，加 `--hop` 后带跳跃段），v6 节点走自己的外部端口、不跳跃；
+开启 `--hop` 后，防火墙的跳跃段放行与 DNAT 只下到 `iptables`（v4 侧）。
 
-- 服务端仍只有一个 hy2 入站监听 `HY2_PORT`：v6 跳跃段由容器内 `ip6tables` DNAT 重定向到它，
-  v4 外部端口由宿主转发到它，两者互不冲突。
-- 跳跃段的 `INPUT` 放行与 DNAT **只下到 ip6tables**，v4 那套 iptables 不会多出两万条端口范围。
-  如果镜像裁剪了 IPv6 NAT（脚本会告警），v6 跳跃也无效，请加 `--no-hop` 退回单端口。
-- 本机防火墙仍按既有安全策略把 `INPUT` 设为 DROP，只放行服务端口与 v6 跳跃段 ——
+- 服务端仍只有一个 hy2 入站监听 `HY2_PORT`：开启 `--hop` 时，全开放族的跳跃段由容器内对应协议族的
+  DNAT 重定向到它，受限族的外部端口由宿主转发到它，两者互不冲突。
+- 开启 `--hop` 后，跳跃段的 `INPUT` 放行与 DNAT **只下到声明全开放的那一族**（v6 全开放时就只下到
+  `ip6tables`），另一族那套 iptables 不会多出两万条端口范围。如果镜像裁剪了该族 NAT（脚本会告警），
+  该族跳跃无效，请加 `--no-hop` 退回单端口。
+- 本机防火墙仍按既有安全策略把 `INPUT` 设为 DROP，只放行服务端口（开启跳跃时再加跳跃段）——
   「v6 全开放」指服务商不限制，不代表脚本会把本机所有端口敞开。
 - `--nat-v4-services` 只影响**客户端节点与分享链接**，服务端入站、凭据、配置文件都不变；
   selector 的 `default` 会自动指向第一个实际生成的节点。
@@ -367,7 +370,7 @@ v4 / v6 节点、更不会把 selector 的 `default` 指向它。按推荐度排
    日常登录切到 v6 地址，v4 唯一端口让给 vless（TCP），v6 承担 hy2 + 端口跳跃：
 
    ```bash
-   bash vps-init.sh --nat --nat-v6-open \
+   bash vps-init.sh --nat --nat-v6-open --hop \
        --nat-ports 30443 --nat-map "vless=30443" \
        --nat-v4-services vless
    ```
@@ -573,21 +576,23 @@ bash vps-init.sh --print-outbounds    # 客户端 outbounds
 | `--tcp-bw N` | 本机带宽（Mbps）。脚本不自动调优，此值只用于在模块 5 打印可直接复制的 `tcpfit tune --role proxy --bw N` 命令；不给则打印示例值 500 |
 | `--shaper-rate RATE` | 出向整形速率（Mbps 数字，如 `1000`）。只用于打印 `tcpfit shape --rate N`，不会自动执行；旧写法 `1000mbit` 仍兼容，打印时归一化为 `1000` |
 | `--bind-all` | 强制 hy2 统一监听 `::`、不按 IP 拆分（显式指定时优先于单 v4 的 `0.0.0.0`） |
-| `--no-hop` | 关闭端口跳跃，客户端用单端口。**v4 与 v6 都受限**的 NAT 机自动执行这一项 |
+| `--hop` | **开启 Hy2 端口跳跃**（默认关闭）；默认区间 `30000:50000`，模块 3 同步下发整段 UDP 放行与 DNAT。已有部署在 keep 模式下会被 `state.env` 旧值覆盖（有告警），要改请配合 `--new-config` 或走 TUI「端口跳跃」面板 |
+| `--hop-range LO:HI` | 开启端口跳跃并使用自定义区间（如 `30000:50000`） |
+| `--no-hop` | 关闭端口跳跃（默认），客户端用单端口、防火墙不开放跳跃段；**v4 与 v6 都受限**的 NAT 机自动执行这一项。既有部署的 `state.env` 若保存了旧 `HOP_RANGE`（旧版默认 `30000:50000`），keep 会沿用原值；要关闭请 `--modules 3,8,9 --new-config --no-hop`（不轮换凭据）或 TUI「端口跳跃」面板 |
 | `--nat` / `--no-nat` | 强制开启 / 关闭 NAT 适配（默认自动检测） |
 | `--manage-only` / `--no-manage-only` | 整机**只做管理、不跑代理**：取消 sing-box 与全部凭据/证书/伪装站、v4 / v6 节点与客户端配置、代理端口与跳跃段的防火墙规则，只保留系统基线、SSH、fail2ban。等价向导里对「是否开启端口转发映射」选「否」；结果写入 `state.env`，重跑沿用；`--no-manage-only` 恢复 |
 | `--nat-wizard` / `--no-nat-wizard` | 交互运行时强制进入 / 跳过「NAT 端口配置向导」；`--yes` / `--modules` / 离线渲染不进入。向导首问「是否开启端口转发映射」，选否即整机只做管理；逐族还可单独关闭某一族 |
 | `--nat-ports LIST` | **v4 受限族**的固定外部端口，只做校验与提示。支持单端口 / 离散 / 连续段混用：`30443`、`30022,30443,30444`、`20000:20020`、`20000:20020,30443` |
 | `--nat-map SPEC` | **v4 受限族**的外部端口映射，如 `"vless=30443,hy2=30444,ssh=30022"`；内外同号时不用给 |
-| `--nat-v4-open` / `--no-nat-v4-open` | 声明 **v4 端口全开放** → 按原配置（默认端口 + 跳跃）/ 受限（默认） |
+| `--nat-v4-open` / `--no-nat-v4-open` | 声明 **v4 端口全开放** → 按原配置（默认端口；开启 `--hop` 后才加跳跃段）/ 受限（默认） |
 | `--nat-v6-open` / `--no-nat-v6-open` | 声明 **v6 端口全开放** → 按原配置 / 受限（默认）；全开放族的跳跃段只发给该族 |
 | `--nat-v6-ports LIST` | **v6 受限族**的固定外部端口清单，格式同 `--nat-ports` |
 | `--nat-v6-map SPEC` | **v6 受限族**的外部端口映射，格式同 `--nat-map` |
-| `--nat-v4-services LIST` / `--nat-v6-services LIST` | 对应族端口不足时只生成指定协议的节点：`vless` / `hy2` / `vless,hy2`；`ssh-only` = 该族唯一端口被 SSH 占用、**不生成任何代理节点**；留空 = 全部生成。`ssh-only` 不能与协议名混用 |
+| `--nat-v4-services LIST` / `--nat-v6-services LIST` | 对应族端口不足时只生成指定协议的节点：`vless` / `hy2` / `anytls` / `ss` / `tuic` 任一或逗号组合；`ssh-only` = 该族唯一端口被 SSH 占用、**不生成任何代理节点**；留空 = 全部生成。`ssh-only` 不能与协议名混用 |
 | `--up-mbps` / `--down-mbps` | 客户端 hy2 带宽（默认 50 / 200） |
-| `--hop-interval D` | 端口跳跃间隔（默认 `15s`），上文示例配置里的 `hop_interval` 就是它 |
+| `--hop-interval D` | 端口跳跃间隔（默认 `15s`，仅开启跳跃时写入客户端），上文示例配置里的 `hop_interval` 就是它 |
 | `--hop-interval-max D` | 跳跃间隔上限、区间内随机化（默认 `30s`，需客户端 sing-box ≥ 1.14.0） |
-| `--hop-range LO:HI` | 自定义 UDP 跳跃端口区间（默认 `30000:50000`；NAT 机改用 `--nat-ports` / `--nat-v6-ports` 指定固定端口） |
+| `--hop-range LO:HI` | 开启端口跳跃并自定义区间（默认关闭；也可用 `--hop` 使用默认 `30000:50000`。NAT 机改用 `--nat-ports` / `--nat-v6-ports` 指定固定端口） |
 | `--tcp-keep-alive D` / `--tcp-keep-alive-int D` | 客户端 TCP 保活时长与探测间隔（默认 `2m` / `30s`） |
 | `--sb-version V` | 锁定 sing-box 安装版本 tag（默认装官方最新版） |
 | `--sb-bandwidth U:D` | **服务端** hy2 限速（上下行 Mbps，如 `200:500`；严格两段、仅一个冒号，三段值会被拒绝）；留空不限制 |
@@ -671,22 +676,22 @@ bash vps-init.sh --print-outbounds    # 客户端 outbounds
                    "reality": { "enabled": true, "public_key": "<PUB>", "short_id": "<SID>" } } },
 
         { "type": "hysteria2", "tag": "洛杉矶 v4.1-hy2", "server": "1.2.3.4",
-          "server_ports": ["30000:50000"], "up_mbps": 50, "down_mbps": 200,
-          "hop_interval": "15s", "hop_interval_max": "30s", "password": "<PW>",
+          "server_port": 16407, "up_mbps": 50, "down_mbps": 200,
+          "password": "<PW>",
           "obfs": { "type": "salamander", "password": "<OBFS-PW>" },
           "tls": { "enabled": true, "server_name": "bing.com", "insecure": false,
                    "certificate_public_key_sha256": ["<pinSHA256>"], "alpn": ["h3"] } },
 
         { "type": "hysteria2", "tag": "洛杉矶 v4.2-hy2", "server": "5.6.7.8",
-          "server_ports": ["30000:50000"], "up_mbps": 50, "down_mbps": 200,
-          "hop_interval": "15s", "hop_interval_max": "30s", "password": "<PW>",
+          "server_port": 16407, "up_mbps": 50, "down_mbps": 200,
+          "password": "<PW>",
           "obfs": { "type": "salamander", "password": "<OBFS-PW>" },
           "tls": { "enabled": true, "server_name": "bing.com", "insecure": false,
                    "certificate_public_key_sha256": ["<pinSHA256>"], "alpn": ["h3"] } },
 
         { "type": "hysteria2", "tag": "洛杉矶 v6-hy2", "server": "2001:db8::1",
-          "server_ports": ["30000:50000"], "up_mbps": 50, "down_mbps": 200,
-          "hop_interval": "15s", "hop_interval_max": "30s", "password": "<PW>",
+          "server_port": 16407, "up_mbps": 50, "down_mbps": 200,
+          "password": "<PW>",
           "obfs": { "type": "salamander", "password": "<OBFS-PW>" },
           "tls": { "enabled": true, "server_name": "bing.com", "insecure": false,
                    "certificate_public_key_sha256": ["<pinSHA256>"], "alpn": ["h3"] } }
@@ -702,6 +707,7 @@ bash vps-init.sh --print-outbounds    # 客户端 outbounds
 - **两种指纹别混用**：JSON 里的 `certificate_public_key_sha256` 是**公钥哈希（base64）**；
   分享链接里的 `pinSHA256` 是**整张证书的 sha256 指纹（hex）**——Hysteria2 官方口径就是
   `openssl x509 -noout -fingerprint -sha256`。两者数值不同，交付摘要里会分开列出。
+- **端口跳跃默认关闭**：要使用跳跃需显式 `--hop` 或 `--hop-range A:B`（防火墙同步放行整段 UDP 并下发 DNAT，客户端改用 `server_ports`）。关闭时客户端只有 `server_port`。
 - **`hop_interval_max` 需要客户端 sing-box ≥ 1.14**：启用端口跳跃时默认写入该字段（跳跃间隔随机化）；
   如果客户端内核是 1.13，会因未知字段拒绝整份 outbounds —— 此时去掉该字段或改用 1.14+ 客户端
   （`--no-hop` 关闭跳跃则不会写入该字段，1.13 客户端可正常使用）。
@@ -709,6 +715,7 @@ bash vps-init.sh --print-outbounds    # 客户端 outbounds
 
 > 示例里的 IP 与上文命令一致，可直接用
 > `bash vps-init.sh --print-outbounds --ips 1.2.3.4,5.6.7.8,2001:db8::1 --node-name "洛杉矶"` 复现
+> （端口跳跃默认关闭，上例为单端口；加 `--hop` 后 hy2 改用 `"server_ports": ["30000:50000"]` 与 `hop_interval*` 字段）
 > （不加 `--node-name` 时前缀会自动识别成本机机房城市；
 > 需在**无 state.env 的干净机器**上复现——已有状态时 `server` 会优先取 state 里存的域名而非裸 IP）。
 
@@ -730,7 +737,7 @@ bash vps-init.sh --print-outbounds    # 客户端 outbounds
   `--nat-ports` / `--nat-map`（v4）与 `--nat-v6-ports` / `--nat-v6-map`（v6）告知固定端口。
   不想跑代理就直接在向导里对「是否开启端口转发映射」选「否」，或用 `--manage-only` ——
   脚本会取消 sing-box、v4 / v6 节点与代理防火墙规则，只留管理通道（详见上文）。
-  防火墙**按族放行**：只做管理的族只放 SSH 内外端口，不再下发 vless / hy2 / 跳跃段规则。
+  防火墙**按族放行**：只做管理的族只放 SSH 内外端口，不再下发代理端口 / 端口跳跃规则。
 - **域名解析**：客户端 `server` 默认用域名，v4 / v6 可各给一个独立域名
   （`--client-domain-v4` / `--client-domain-v6`），只给 `--client-domain` 则两族共用，
   未给则回退 `--domain`；详见上文。上线前分别确认 A / AAAA 记录指向本机；

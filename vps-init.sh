@@ -429,7 +429,9 @@ init_defaults() {
     TUIC_PW="${TUIC_PW:-}"
     HY2_PORT="${HY2_PORT:-16407}"
     FALLBACK_PORT="${FALLBACK_PORT:-8443}"
-    HOP_RANGE="${HOP_RANGE:-30000:50000}"
+    # Hysteria2 端口跳跃默认关闭（opt-in）：整段 UDP 开口 + DNAT 转发属于额外攻击面，
+    # 也要求服务商转发整段端口。需要时用 --hop（默认 30000:50000）或 --hop-range A:B 显式开启。
+    HOP_RANGE="${HOP_RANGE:-}"
     SHAPER_RATE="${SHAPER_RATE:-}"
     TCP_BW="${TCP_BW:-}"
 
@@ -481,7 +483,7 @@ init_defaults() {
     NAT_V6_PORTS="${NAT_V6_PORTS:-}"
     NAT_V6_MAP="${NAT_V6_MAP:-}"
     # 双栈能力不对等：某一族是独立公网、端口全开放时，该族就按原配置
-    #   （默认服务端口 + HOP_RANGE 端口跳跃），只有受限族才用固定端口。
+    #   （默认服务端口；HOP_RANGE 非空时另加端口跳跃），只有受限族才用固定端口。
     #   1 = 该族全开放；0 = 该族受限（用上面各自的端口清单 / 映射）。
     #   NAT_ACTIVE=0（非 NAT 机）时两族一律按原配置，这两个标志不参与判断。
     #   服务商的端口策略脚本测不出，默认 0（保守：整机按受限处理），由交互向导或 CLI 显式声明。
@@ -856,8 +858,9 @@ usage() {
   --vless-port N        VLESS-Reality 端口（默认 443）
   --hy2-port N          Hysteria2 端口（默认 16407）
   --fallback-port N     Caddy 回落端口（默认 8443）
-  --hop-range A:B       Hysteria2 端口跳跃范围（默认 30000:50000）
-  --no-hop              关闭端口跳跃，客户端只连单个 hy2 端口
+  --hop                开启 Hysteria2 端口跳跃（默认范围 30000:50000，同步下发防火墙放行与 DNAT）
+  --hop-range A:B      开启端口跳跃并指定范围（默认关闭；开启后客户端用跳跃段、防火墙同步放行）
+  --no-hop              关闭端口跳跃（默认），客户端只连单个 hy2 端口，防火墙不开放跳跃段
   --ips LIST            手动指定 IP 列表（逗号分隔），留空则自动探测本机公网地址
                         v4/v6 分族独立判定：某族网卡上只有私网地址（NAT 机型）时，
                         该族走出口探测补齐公网地址
@@ -873,27 +876,27 @@ usage() {
   --no-nat-wizard       跳过向导（--yes / --modules / --print-* / --status 本来就不进入）
                         向导先问「是否开启端口转发映射」：选否即整机只做管理；
                         选是再逐族问是否全开放 / 只给固定端口 / 该族只做管理。
-                        全开放族按原配置（默认端口 + 端口跳跃）。结果存入 state.env
+                        全开放族按原配置（默认端口；端口跳跃默认关闭，开启后才下发）。结果存入 state.env
   --nat-ports LIST      v4 受限族的固定外部端口清单，仅用于校验与提示
                         支持单端口/离散端口/连续段，逗号混用：
                           30443 | 30022,30443,30444 | 20000:20020 | 20000:20020,30443
   --nat-map SPEC        v4 受限族的外部端口映射，如 "vless=30443,hy2=30444,ssh=30022"
                         内外端口不同号时才需要；未登记 = 内外同号，直接用服务端口
-  --nat-v4-open         v4 端口全开放 → 按原配置（默认端口 + 跳跃），不套固定端口
+  --nat-v4-open         v4 端口全开放 → 按原配置（默认端口；已开启跳跃才用跳跃段），不套固定端口
   --no-nat-v4-open      v4 受限（默认）
-  --nat-v6-open         v6 端口全开放 → 按原配置（默认端口 + 跳跃）
+  --nat-v6-open         v6 端口全开放 → 按原配置（默认端口；已开启跳跃才用跳跃段）
   --no-nat-v6-open      v6 受限（默认）
   --nat-v6-ports LIST   v6 受限族的固定外部端口清单（格式同 --nat-ports）
   --nat-v6-map SPEC     v6 受限族的外部端口映射（格式同 --nat-map）
   --nat-v4-services LIST
-                        v4 端口不足时只生成指定协议的节点：vless / hy2 / vless,hy2；
+                        v4 端口不足时只生成指定协议的节点：vless / hy2 / anytls / ss / tuic 任一或组合；
                         ssh-only = 该族唯一端口被 SSH 占用，不生成任何 v4 代理节点
   --nat-v6-services LIST
                         v6 同上；ssh-only = v6 只跑 SSH，不生成任何 v6 代理节点
   --up-mbps N           客户端 hy2 上行带宽（默认 50；仅当 state.env 中该值为空时
                         才省略限速字段、客户端回落 BBR CC——CLI 不传参拿到的就是 50）
   --down-mbps N         客户端 hy2 下行带宽（默认 200）
-  --hop-interval D      端口跳跃间隔（默认 15s）
+  --hop-interval D      端口跳跃间隔（默认 15s，仅开启跳跃时写入客户端）
   --hop-interval-max D  跳跃间隔上限，随机化（默认 30s，需 sing-box >= 1.14.0）
   --tcp-keep-alive D    TCP 保活时长（默认 2m）
   --tcp-keep-alive-int D
@@ -1087,11 +1090,11 @@ need_nat_v4_services() { # <spec>
         it="${it// /}"; it="${it,,}"
         case "$it" in
             vless|hy2|anytls|ss|tuic|ssh-only) ;;
-            *) die "--nat-v4-services 只支持 vless / hy2 / ssh-only，逗号分隔（收到: $spec）";;
+            *) die "--nat-v4-services 只支持 vless / hy2 / anytls / ss / tuic / ssh-only，逗号分隔（收到: $spec）";;
         esac
     done
     [[ ${#items[@]} -eq 1 || $spec != *ssh-only* ]] \
-        || die "--nat-v4-services 的 ssh-only 不能与 vless / hy2 混用（收到: $spec）"
+        || die "--nat-v4-services 的 ssh-only 不能与代理协议（vless / hy2 / anytls / ss / tuic）混用（收到: $spec）"
     return 0
 }
 need_nat_v6_services() { # <spec> —— v6 受限族的同类校验
@@ -1104,11 +1107,11 @@ need_nat_v6_services() { # <spec> —— v6 受限族的同类校验
         it="${it// /}"; it="${it,,}"
         case "$it" in
             vless|hy2|anytls|ss|tuic|ssh-only) ;;
-            *) die "--nat-v6-services 只支持 vless / hy2 / ssh-only，逗号分隔（收到: $spec）";;
+            *) die "--nat-v6-services 只支持 vless / hy2 / anytls / ss / tuic / ssh-only，逗号分隔（收到: $spec）";;
         esac
     done
     [[ ${#items[@]} -eq 1 || $spec != *ssh-only* ]] \
-        || die "--nat-v6-services 的 ssh-only 不能与 vless / hy2 混用（收到: $spec）"
+        || die "--nat-v6-services 的 ssh-only 不能与代理协议（vless / hy2 / anytls / ss / tuic）混用（收到: $spec）"
     return 0
 }
 parse_nat_map() { # <spec> 形如 vless=30443,hy2=30444,ssh=30022
@@ -1125,7 +1128,7 @@ parse_nat_map() { # <spec> 形如 vless=30443,hy2=30444,ssh=30022
         k="${it%%=*}"; v="${it#*=}"; k="${k,,}"
         case "$k" in
             vless|hy2|anytls|ss|tuic|ssh|fallback) ;;
-            *) die "--nat-map 未知服务「$k」：只支持 vless / hy2 / ssh / fallback";;
+            *) die "--nat-map 未知服务「$k」：只支持 vless / hy2 / anytls / ss / tuic / ssh / fallback";;
         esac
         is_port "$v" || die "--nat-map 的 ${k} 外部端口非法：$v"
         NAT_EXT["$k"]="$v"
@@ -1140,7 +1143,7 @@ warn_shared_ext_ports() { # <表名> <参数名>：同一外部端口被多个�
     local _arg="$2"
     local -a _seen=()
     local kk vv dup=""
-    for kk in vless hy2 ssh fallback; do
+    for kk in vless hy2 anytls ss tuic ssh fallback; do
         [[ -n ${_tbl[$kk]:-} ]] || continue
         vv="${_tbl[$kk]}"
         if [[ " ${_seen[*]:-} " == *" $vv "* ]]; then dup="$vv"; fi
@@ -1171,7 +1174,7 @@ parse_nat_map6() { # <spec> 形如 vless=31443,hy2=31444,ssh=31022
         k="${it%%=*}"; v="${it#*=}"; k="${k,,}"
         case "$k" in
             vless|hy2|anytls|ss|tuic|ssh|fallback) ;;
-            *) die "--nat-v6-map 未知服务「$k」：只支持 vless / hy2 / ssh / fallback";;
+            *) die "--nat-v6-map 未知服务「$k」：只支持 vless / hy2 / anytls / ss / tuic / ssh / fallback";;
         esac
         is_port "$v" || die "--nat-v6-map 的 ${k} 外部端口非法：$v"
         NAT_EXT6["$k"]="$v"
@@ -1183,7 +1186,7 @@ parse_nat_map6() { # <spec> 形如 vless=31443,hy2=31444,ssh=31022
 #   NAT_ACTIVE=0（两族都全开放）→ 一律用服务端监听端口，按原配置。
 #   受限族：登记过外部端口就用外部端口（宿主 DNAT 转到内部端口）；未登记 = 内外同号，用内部端口。
 #   全开放族：不套映射，仍用服务端监听端口。
-client_port_for() { # <vless|hy2|ssh|fallback> <ip>
+client_port_for() { # <kind: vless/hy2/anytls/ss/tuic/ssh/fallback> <ip>
     local kind="$1" ip="${2:-}" internal="" ext=""
     case "$kind" in
         vless)    internal="$VLESS_PORT";;
@@ -1244,16 +1247,6 @@ client_host_source_for() { # <ip>：该地址族 server 的来源，分开配置
     elif [[ -n ${CLIENT_DOMAIN:-} ]]; then printf -- '--client-domain'
     elif looks_like_domain "${DOMAIN:-}"; then printf -- '--domain 回退'
     else printf 'IP（未指定域名）'
-    fi
-}
-client_host_source() { # 整体来源说明（兼容旧调用方）
-    if [[ ${CLIENT_DOMAIN_FORCE_IP:-0} -eq 1 ]]; then printf '已用 --no-client-domain 显式关闭，server 使用 IP'
-    elif [[ -n ${CLIENT_DOMAIN_V4:-} && -n ${CLIENT_DOMAIN_V6:-} ]]; then printf -- '--client-domain-v4 / --client-domain-v6 分族指定'
-    elif [[ -n ${CLIENT_DOMAIN_V4:-} ]]; then printf -- '--client-domain-v4 指定（v4）；v6 用共用域名 / --domain / IP'
-    elif [[ -n ${CLIENT_DOMAIN_V6:-} ]]; then printf -- '--client-domain-v6 指定（v6）；v4 用共用域名 / --domain / IP'
-    elif [[ -n ${CLIENT_DOMAIN:-} ]]; then printf -- '--client-domain 指定'
-    elif looks_like_domain "${DOMAIN:-}"; then printf -- '--domain 自动回退'
-    else printf '未指定域名，server 使用 IP'
     fi
 }
 client_domain_report() { # <summary|status>：按 v4 / v6 分族打印客户端 server 的来源
@@ -1504,7 +1497,7 @@ mark_cli() {
     local opt="$1" key
     case "$opt" in
         --ips)          key="IP_LIST";;
-        --no-hop)       key="HOP_RANGE";;
+        --hop|--no-hop|--hop-range) key="HOP_RANGE";;
         --nat|--no-nat) key="NAT_MODE";;
         --no-nat-v4-open) key="NAT_V4_OPEN";;
         --no-nat-v6-open) key="NAT_V6_OPEN";;
@@ -1580,6 +1573,7 @@ parse_cli_args() {
             --ss-port) need_val "$@"; need_port "--ss-port" "$2"; SS_PORT="$2"; shift 2;;
             --tuic-port) need_val "$@"; need_port "--tuic-port" "$2"; TUIC_PORT="$2"; shift 2;;
             --fallback-port) need_val "$@"; need_port "--fallback-port" "$2"; FALLBACK_PORT="$2"; shift 2;;
+            --hop) HOP_RANGE="30000:50000"; need_hop_range; shift;;
             --hop-range) need_val "$@"; HOP_RANGE="$2"; need_hop_range; shift 2;;
             --no-hop) HOP_RANGE=""; shift;;
             --ips) need_val "$@"
@@ -2710,6 +2704,10 @@ m_firewall() {
             protocol_enabled ss && ipt_head "$fw" INPUT -p udp --dport "$SS_PORT" -j ACCEPT
             protocol_enabled tuic && ipt_head "$fw" INPUT -p udp --dport "$TUIC_PORT" -j ACCEPT
         fi
+        # 端口跳跃默认关闭：关闭时不下发任何整段放行/DNAT，并清掉历史残留（见下方清扫）。
+        if [[ -z ${HOP_RANGE:-} && $proxy_ok -eq 1 ]]; then
+            info "${fw}：端口跳跃未启用（默认）—— 不开放整段 UDP、不下发 DNAT"
+        fi
         # 跳跃段只下发给「端口全开放」的那一族：受限族既没转发整段 UDP，也没必要放行。
         local hop_fw=1
         if [[ ${NAT_ACTIVE:-0} -eq 1 ]]; then
@@ -3185,6 +3183,42 @@ tui_ports() {
     tui_msg "${out:-无法读取端口状态（ss 不可用）}"
 }
 
+tui_hop() {
+    local cur="${HOP_RANGE:-}" state
+    if [[ -n $cur ]]; then
+        state="已开启：${cur}（防火墙放行整段 UDP + DNAT 到 :${HY2_PORT}）"
+    else
+        state="已关闭（默认：hy2 单端口，防火墙不开放跳跃段、不做 DNAT 转发）"
+    fi
+    # 未启用 hy2 时开启跳跃没有 DNAT 目标：先提示，避免用户以为开了就生效
+    protocol_enabled hy2 || state+="｜注意：当前未启用 hy2 协议，开启跳跃不会生效"
+    local b; b="$(tui_bin)" || return 1
+    local c; c="$("$b" --title "端口跳跃（Hysteria2）" --menu "当前：${state}" 18 82 4 \
+        1 "开启（默认范围 30000:50000，并同步防火墙/配置/交付）" \
+        2 "开启（自定义范围，并同步防火墙/配置/交付）" \
+        3 "关闭（清理跳跃放行与 DNAT，并同步配置/交付）" \
+        0 "返回" 3>&1 1>&2 2>&3)" || return 0
+    case "$c" in
+        1) _tui_apply_hop --hop-range 30000:50000;;
+        2) local r; r="$("$b" --title "端口跳跃范围" --inputbox "格式 A:B（1<=A<B<=65535）" 10 60 "30000:50000" 3>&1 1>&2 2>&3)" || return 0
+           [[ -n $r ]] || return 0
+           _tui_apply_hop --hop-range "$r";;
+        3) _tui_apply_hop --no-hop;;
+        *) return 0;;
+    esac
+}
+
+_tui_apply_hop() {
+    # 模块 3 同步防火墙；8/9 重渲染配置与交付（不选模块 6 → 不轮换凭据）
+    local rc=0
+    bash "$(tui_self)" --yes --modules 3,8,9 --config-mode new "$@" || rc=$?
+    if [[ $rc -eq 0 ]]; then
+        tui_pause "端口跳跃设置已应用（防火墙 / 配置 / 交付已同步）"
+    else
+        tui_pause "端口跳跃设置未完成（退出码 ${rc}）：退出界面后按 --modules 3,8,9 --new-config 重跑并查看输出"
+    fi
+}
+
 tui_deploy() {
     local b; b="$(tui_bin)" || return 1
     local sel; sel="$("$b" --title "部署 / 重跑" --checklist "选择要执行的模块" 24 78 10 \
@@ -3207,12 +3241,12 @@ run_tui() {
     while true; do
         local c
         local _st; _st="$(systemctl is-active sing-box 2>/dev/null || echo unknown)"
-        c="$("$b" --title "vps-init TUI [sing-box: ${_st}]" --menu "sing-box 开荒管理" 25 82 14 \
+        c="$("$b" --title "vps-init TUI [sing-box: ${_st}]" --menu "sing-box 开荒管理" 26 82 15 \
             1 "状态概览" 2 "协议管理（5 种协议）" 3 "节点清单" \
             4 "TCP 调优" 5 "sing-box 保活" 6 "端口占用预检" \
             7 "部署 / 重跑模块" 8 "查看交付信息" 9 "探针（Komari）" \
             10 "诊断（doctor）" 11 "sing-box 日志" \
-            12 "NAT 端口向导" 13 "客户端域名（v4/v6）" 14 "维护（回滚/卸载）" 0 "退出" 3>&1 1>&2 2>&3)" || break
+            12 "NAT 端口向导" 13 "客户端域名（v4/v6）" 14 "维护（回滚/卸载）" 15 "端口跳跃" 0 "退出" 3>&1 1>&2 2>&3)" || break
         case "$c" in
             1) tui_msg "$(bash "$src" --status 2>&1)";;
             2) tui_protocols;;
@@ -3228,6 +3262,7 @@ run_tui() {
             12) tui_nat;;
             13) tui_domain;;
             14) tui_maint;;
+            15) tui_hop;;
             0) break;;
         esac
     done
@@ -4158,7 +4193,7 @@ local_bind_addr() { # <4|6> [候选私网地址...]
 #   容器里看不到宿主的端口转发表，也看不到面板配置 → 必须用户给 --nat-ports / --nat-map。
 #   同理「v6 是独立公网、端口全开放」也只能由用户用 --nat-v6-open 声明，脚本不猜。
 # 因此脚本只做几件确定不会错的事：
-#   1) 自动关闭端口跳跃（默认 30000:50000 要两万个 UDP 端口，NAT 机不可能转发）
+#   1) 自动关闭端口跳跃（开启后要整段 UDP 端口，NAT 受限族不可能转发）
 #      例外：--nat-v6-open 声明 v6 全开放时保留跳跃，但只对 v6 节点生效
 #   2) 不擅自改 SSH 端口（改成未映射的端口会直接锁死登录）
 #   3) 打印端口清单，并在给了 --nat-map 时把客户端 v4 端口换成外部端口
@@ -4278,10 +4313,10 @@ nat_port_report() { # 分族端口清单（stdout，供交付摘要 / --status�
             open="${NAT_V6_OPEN:-0}"; spec="${NAT_V6_PORTS:-}"; svc="${NAT_V6_SERVICES:-}"
         fi
         if [[ $open -eq 1 ]]; then
-            printf '    %s：端口全开放 → 按原配置（服务端内部端口 + 端口跳跃）\n' "$fam"
+            printf '    %s：端口全开放 → 按原配置（服务端内部端口%s）\n' "$fam" "$([[ -n ${HOP_RANGE:-} ]] && echo ' + 端口跳跃（已开启）' || echo '，端口跳跃未启用')"
             continue
         fi
-        # 该族不开启端口转发映射：只列 SSH。继续列 vless / hy2 / fallback 会让人误以为
+        # 该族不开启端口转发映射：只列 SSH。继续列各代理端口会让人误以为
         # 还要去面板映射这些端口，而实际该族一个代理节点都不生成。
         if [[ $svc == ssh-only ]]; then
             local ext_ssh
@@ -4358,7 +4393,7 @@ apply_nat_adaptation() {
     if [[ $v4open -eq 0 && $v6open -eq 0 ]]; then
         if [[ -n $HOP_RANGE && -z ${CLI_SET[HOP_RANGE]:-} ]]; then
             HOP_RANGE=""
-            warn "v4 / v6 端口均受限，已自动关闭端口跳跃（默认 30000:50000 需要 2 万个 UDP 端口，宿主不会转发）"
+            warn "v4 / v6 端口均受限，已自动关闭端口跳跃（整段 UDP 需要宿主转发，受限族不会转发）"
             warn "若服务商确实转发了整段 UDP 端口，请显式传 --hop-range A:B 保留"
         elif [[ -n $HOP_RANGE ]]; then
             warn "已显式指定 --hop-range ${HOP_RANGE}：但 v4/v6 都是受限族，脚本不会给受限族下发 DNAT / server_ports 跳跃段（${HOP_RANGE} 实际不生效）"
@@ -4418,7 +4453,7 @@ apply_nat_adaptation() {
         elif [[ -n $spec && $hit -eq 0 ]]; then
             # 单端口被 SSH 独占：TCP 上 SSH 与 vless 不能共用一个外部端口，该族物理上跑不了代理
             other="v6"; [[ $fam == v6 ]] && other="v4"
-            warn "${fam} 固定端口清单 [${spec}] 不含任何可承载代理服务（vless / hy2 / fallback）的外部端口：该族目前只够 SSH 用"
+            warn "${fam} 固定端口清单 [${spec}] 不含任何可承载代理服务（vless / hy2 / anytls / ss / tuic / fallback）的外部端口：该族目前只够 SSH 用"
             if [[ $fam == v4 && $v6open -eq 1 || $fam == v6 && $v4open -eq 1 ]]; then
                 warn "  推荐：把 SSH 迁到全开放的 ${other} 族登录，把这个端口让给 vless（TCP），再加 --nat-${fam}-services vless"
                 warn "  或该族彻底不跑代理：--nat-${fam}-services ssh-only，代理全部走 ${other} 族"
@@ -4426,12 +4461,12 @@ apply_nat_adaptation() {
                 warn "  两族都没有可承载代理的端口，物理上无解：请让服务商增加外部端口"
             fi
         elif [[ -z $spec ]]; then
-            warn "未给 ${fam} 固定端口清单（--nat-ports / --nat-v6-ports）：请确认 vless/hy2/fallback/SSH 端口都已转发"
+            warn "未给 ${fam} 固定端口清单（--nat-ports / --nat-v6-ports）：请确认 vless / hy2 / anytls / ss / tuic / fallback / SSH 端口都已转发"
         elif [[ $spec != *:* && -z $svc ]]; then
             local -a _ps=(); IFS=',' read -r -a _ps <<< "$spec"
             if (( ${#_ps[@]} < 4 )); then
                 warn "${fam} 固定端口只有 ${#_ps[@]} 个：默认仍会为该族生成 vless + hy2 两个节点（另需 fallback / SSH）"
-                warn "端口不够时用 --nat-${fam}-services vless 或 hy2 只保留一个协议的节点"
+                warn "端口不够时用 --nat-${fam}-services vless / hy2 / anytls / ss / tuic 只保留一个协议的节点"
             fi
         fi
     done
@@ -4479,6 +4514,16 @@ interactive_feature_wizard() {
         esac
     done
     [[ -n $_p ]] && PROTOCOLS="$_p"
+    # 2) 端口跳跃（默认关闭：整段 UDP 放行与 DNAT 是额外攻击面，按需开启）
+    #    未启用 hy2 时直接不问：没有 hy2 入站时开跳跃既无 DNAT 目标，也无意义。
+    if ! protocol_enabled hy2; then
+        HOP_RANGE=""
+    elif ask_yn "开启 Hysteria2 端口跳跃（整段 UDP 放行 + DNAT；默认关闭）？" n; then
+        local _hr; _hr="$(ask "端口跳跃范围 A:B" "30000:50000")"
+        HOP_RANGE="$_hr"; need_hop_range
+    else
+        HOP_RANGE=""
+    fi
     # 3) tcpfit
     local t; t="$(ask "tcpfit：1=基础调优 2=一键调优(约10分钟) 3=跳过" "1")"
     case "$t" in
@@ -4527,7 +4572,7 @@ interactive_nat_wizard() {
         printf '  自动检测：未发现 NAT 特征（v4 网卡有全局地址）\n'
     fi
     printf '  IPv6 地址：%s\n' "$([[ $has_v6 -eq 1 ]] && echo '已检测到' || echo '未检测到')"
-    printf '  规则：某族「端口全开放」→ 该族按原配置（默认服务端口 + 端口跳跃）；\n'
+    printf '  规则：某族「端口全开放」→ 该族按原配置（默认服务端口；端口跳跃默认关闭）；\n'
     printf '        「只开放固定端口」→ 交互式添加端口范围并分配各服务外部端口。\n'
     hr
 
@@ -4614,7 +4659,7 @@ interactive_nat_wizard() {
             else
                 NAT_V6_OPEN=1
             fi
-            info "${label}：端口全开放 → 按原配置（默认服务端口 + 端口跳跃）"
+            info "${label}：端口全开放 → 按原配置（默认服务端口；端口跳跃默认关闭，可用 --hop 开启）"
             continue
         fi
         if [[ $fam == v4 ]]; then NAT_V4_OPEN=0; else NAT_V6_OPEN=0; fi
@@ -4649,6 +4694,10 @@ interactive_nat_wizard() {
         printf '  为 %s 的每个服务指定外部端口；内外同号就直接回车。\n' "$label"
         map=""; svc=""
         for k in vless hy2 anytls ss tuic fallback ssh; do
+            # 未启用的代理协议不问外部端口：默认值与内部同号、不会写进映射，问了反而让人困惑
+            case $k in
+                vless|hy2|anytls|ss|tuic) protocol_enabled "$k" || continue;;
+            esac
             case $k in
                 vless) defp="$VLESS_PORT";; hy2) defp="$HY2_PORT";; anytls) defp="$ANYTLS_PORT";; ss) defp="$SS_PORT";; tuic) defp="$TUIC_PORT";;
                 fallback) defp="$FALLBACK_PORT";; ssh) defp="$SSH_PORT";;
@@ -4671,8 +4720,18 @@ interactive_nat_wizard() {
                     svc="ssh-only"
                     info "${label}：设为 ssh-only，外部端口只用于 SSH 登录，该族不出代理节点"
                 elif ask_yn "是否只保留一个协议的节点（避免下发连不上的节点）？" n; then
-                    svc="$(ask "只保留 vless 还是 hy2" "vless")"
-                    svc="${svc,,}"; [[ $svc == hy2 ]] || svc="vless"
+                    # 候选来自当前启用的代理协议，不写死 vless/hy2：多协议机型（如只启用了
+                    # anytls）若被迫选 vless，会因为协议未启用而一个节点都生成不出来。
+                    local _pick_opts="" _pick_list="" _pk _pick_def
+                    for _pk in vless hy2 anytls ss tuic; do
+                        protocol_enabled "$_pk" || continue
+                        _pick_opts+="${_pick_opts:+ / }${_pk}"; _pick_list+=" ${_pk}"
+                    done
+                    if [[ -z $_pick_opts ]]; then _pick_opts="vless / hy2"; _pick_list=" vless hy2"; fi
+                    _pick_def="${_pick_opts%% *}"
+                    svc="$(ask "只保留哪一个协议（${_pick_opts}）" "$_pick_def")"
+                    svc="${svc// /}"; svc="${svc,,}"
+                    [[ " ${_pick_list# } " == *" ${svc} "* ]] || svc="$_pick_def"
                 fi
             fi
         fi
@@ -5536,7 +5595,7 @@ m_summary() {
                 "$([[ -n $CERT_SHA256 ]] && echo 'pinSHA256 指纹' || echo '允许不安全(未取到指纹)')"
             printf '  pinSHA256 : %s（链接用证书指纹）\n' "${CERT_SHA256:-<未生成>}"
             [[ -n $CERT_HASH ]] && printf '  公钥哈希  : %s（sing-box 客户端 JSON 用）\n' "$CERT_HASH"
-            local hop_note='未启用跳跃'
+            local hop_note='端口跳跃未启用（默认关闭，--hop 可开启）'
             local -a _hop_ips=()
             local _hx
             for _hx in "${NODE_IPS[@]:-}"; do
@@ -5807,7 +5866,7 @@ show_status() {
     hr; printf '  当前配置状态（只读，不修改任何东西）\n'; hr
     if [[ -f $STATE_FILE ]]; then
         info "状态文件：$STATE_FILE"
-        grep -E '^(SSH_PORT|DOMAIN|CLIENT_DOMAIN|CLIENT_DOMAIN_V4|CLIENT_DOMAIN_V6|CLIENT_DOMAIN_FORCE_IP|TZ_NAME|HY2_PORT|VLESS_PORT|SHAPER_RATE|REALITY_SNI|NAT_MODE|NAT_V4_OPEN|NAT_V6_OPEN|NAT_PORTS|NAT_V6_PORTS)=' "$STATE_FILE" 2>/dev/null | sed 's/^/    /' || true
+        grep -E '^(PROTOCOLS|SSH_PORT|DOMAIN|CLIENT_DOMAIN|CLIENT_DOMAIN_V4|CLIENT_DOMAIN_V6|CLIENT_DOMAIN_FORCE_IP|TZ_NAME|HY2_PORT|VLESS_PORT|ANYTLS_PORT|SS_PORT|TUIC_PORT|HOP_RANGE|SHAPER_RATE|REALITY_SNI|NAT_MODE|NAT_V4_OPEN|NAT_V6_OPEN|NAT_PORTS|NAT_V6_PORTS)=' "$STATE_FILE" 2>/dev/null | sed 's/^/    /' || true
     else
         warn "未找到 $STATE_FILE，本机可能尚未执行过本脚本"
     fi
@@ -5839,7 +5898,7 @@ show_status() {
     hr
     if command -v ss >/dev/null; then
         info "监听端口："
-        ss -tulnp 2>/dev/null | grep -E ":(22|${SSH_PORT}|${VLESS_PORT}|${HY2_PORT}|${FALLBACK_PORT})\b" | sed 's/^/    /' || true
+        ss -tulnp 2>/dev/null | grep -E ":(22|${SSH_PORT}|${VLESS_PORT}|${HY2_PORT}|${ANYTLS_PORT}|${SS_PORT}|${TUIC_PORT}|${FALLBACK_PORT})\b" | sed 's/^/    /' || true
     fi
     if command -v iptables >/dev/null; then
         info "防火墙 INPUT 策略："
@@ -6126,13 +6185,23 @@ cmd_doctor() {
                 fi
             fi
         fi
-        # 残留整段 DNAT（历史范围 / 手工改过）提示：不依赖当前 HOP_RANGE
-        local _stale
-        _stale="$(iptables -t nat -S PREROUTING 2>/dev/null \
-            | awk -v p=":${HY2_PORT}" '$0 ~ /--dport [0-9]+:[0-9]+/ && index($0, "--to-destination " p) {for(i=1;i<=NF;i++) if($i=="--dport"){print $(i+1); exit}}' || true)"
-        if [[ -n $_stale && "$_stale" != "$HOP_RANGE" ]]; then
-            dchk warn "发现残留端口跳跃 DNAT" "范围 ${_stale} → :${HY2_PORT}（当前配置 ${HOP_RANGE:-无}）；不需要请重跑 --uninstall 或手动删除"
-        fi
+        # 残留整段 DNAT（历史范围 / 手工改过）提示：不依赖当前 HOP_RANGE。
+        # v4 / v6 都要查（用已捕获的 _nat4 / _nat6，避免重复取数）；此前只查 v4，
+        # v6 侧残留（例如改范围 / 关闭跳跃后未清掉的旧 DNAT）体检完全看不见。
+        local _stale _stale_fam _stale_src
+        for _stale_fam in 4 6; do
+            if [[ $_stale_fam == 4 ]]; then
+                _stale_src="$_nat4"
+            else
+                [[ $_nat6_ok -eq 1 ]] || continue
+                _stale_src="$_nat6"
+            fi
+            _stale="$(printf '%s\n' "$_stale_src" \
+                | awk -v p=":${HY2_PORT}" '$0 ~ /--dport [0-9]+:[0-9]+/ && index($0, "--to-destination " p) {for(i=1;i<=NF;i++) if($i=="--dport"){print $(i+1); exit}}' || true)"
+            if [[ -n $_stale && "$_stale" != "$HOP_RANGE" ]]; then
+                dchk warn "发现残留端口跳跃 DNAT（v${_stale_fam}）" "范围 ${_stale} → :${HY2_PORT}（当前配置 ${HOP_RANGE:-无}）；不需要请重跑 --uninstall 或手动删除"
+            fi
+        done
     fi
 
     # ---- 7. 客户端域名解析 ----
@@ -6390,7 +6459,7 @@ cmd_uninstall() {
         printf '    3. 拆除回落站：停用 caddy、删除本脚本写入的 Caddyfile 与伪装站页面\n'
         printf '       （回落站是代理组件：其证书就在 %s 里，删证书后 Caddy 必然起不来）\n' "$SB_DIR"
         printf '    4. 删除 /root/vps-init.info / vps-init.client-outbounds.json（含凭据明文）\n'
-        printf '    5. 清除防火墙代理端口放行（vless / hy2 / fallback / 跳跃段）与跳跃 DNAT；\n'
+        printf '    5. 清除防火墙代理端口放行（vless / hy2 / anytls / ss / tuic / fallback / 跳跃段）与跳跃 DNAT；\n'
         printf '       80 放行仅当回落站确为本脚本部署时才清除（用户自建站点不动）\n'
         printf '    6. 状态文件：写入「只做管理」或按 --purge-state 删除\n'
         printf '    保留：SSH 加固与放行规则、fail2ban、tcpfit、系统基线（caddy 程序本体也保留）。\n'
@@ -6494,6 +6563,17 @@ cmd_uninstall() {
         ipt_un "$_fw" INPUT -p tcp --dport "$VLESS_PORT" -j ACCEPT
         ipt_un "$_fw" INPUT -p tcp --dport "$FALLBACK_PORT" -j ACCEPT
         ipt_un "$_fw" INPUT -p udp --dport "$HY2_PORT" -j ACCEPT
+        # 多协议端口：模块 3 按 protocol_enabled 逐协议放行，卸载必须对称删干净
+        if protocol_enabled anytls; then
+            ipt_un "$_fw" INPUT -p tcp --dport "$ANYTLS_PORT" -j ACCEPT
+        fi
+        if protocol_enabled ss; then
+            ipt_un "$_fw" INPUT -p tcp --dport "$SS_PORT" -j ACCEPT
+            ipt_un "$_fw" INPUT -p udp --dport "$SS_PORT" -j ACCEPT
+        fi
+        if protocol_enabled tuic; then
+            ipt_un "$_fw" INPUT -p udp --dport "$TUIC_PORT" -j ACCEPT
+        fi
         # 80 放行只有本脚本部署过回落站时才删：非本脚本的站点可能同样依赖 80，
         # 规则本身无法区分归属，只能按「回落站是否 ours」决定
         if (( _caddy_ours )); then

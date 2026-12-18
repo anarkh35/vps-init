@@ -131,6 +131,14 @@ chk "B1 关闭跳跃时没有任何残缺的 --dport 规则" "0" "$(grep -cE 'dp
 chk "B2 关闭跳跃时仍放行 hy2 主端口（v4+v6 各一条，插链首）" "2" "$(grep -cE -- '-I INPUT 1 -p udp --dport 16407 -j ACCEPT' "$IPT_LOG")"
 chk "B3 关闭跳跃时不生成 DNAT 规则" "0" "$(grep -cE 'PREROUTING.*DNAT' "$IPT_LOG")"
 
+# 新默认：不带任何跳跃参数 → 端口跳跃关闭（不开放整段 UDP、不下发 DNAT）
+: > "$IPT_LOG"; : > "$IPT_RULES4"; : > "$IPT_RULES6"
+bash "$T/run-copy.sh" --yes --modules 3 --hy2-port 16407 >/dev/null 2>&1
+_rc=$?
+chk "B0d 默认（不传跳跃参数）模块 3 完整跑通" "0" "$_rc"
+chk "B0d1 默认不开放整段 UDP 放行" "0" "$(grep -cE -- 'dport 30000:50000.*ACCEPT' "$IPT_LOG")"
+chk "B0d2 默认不下发 DNAT 转发" "0" "$(grep -cE 'PREROUTING.*DNAT' "$IPT_LOG")"
+
 : > "$IPT_LOG"; : > "$IPT_RULES4"; : > "$IPT_RULES6"
 bash "$T/run-copy.sh" --yes --modules 3 --hop-range 30000:50000 --hy2-port 16407 >/dev/null 2>&1
 _rc=$?
