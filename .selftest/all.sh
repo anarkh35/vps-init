@@ -9,9 +9,24 @@
 #   6) fuzz.sh     边界模糊   —— 只读命令取值矩阵：坏参数不崩、退出码合理、--json 可解析
 #
 # 用法： bash .selftest/all.sh
-# 前置： 无。全部落在 .selftest/ 内，不触碰真实系统路径。
+# 前置： 无。不触碰真实系统路径；沙箱改在系统临时目录的独立副本里跑，不在仓库内落产物。
 set -uo pipefail
-cd "$(dirname "$0")/.." || exit 1
+REPO="$(cd "$(dirname "$0")/.." && pwd)" || exit 1
+cd "$REPO" || exit 1
+
+# 各层会在 .selftest/ 下反复生成/删除沙箱（etc/root/bin/state/log…）。直接在仓库里跑时
+# 仓库常位于 OneDrive：同步/杀软会锁文件，Windows 回收站包装器也可能删除失败（trash-failed），
+# 造成随机假红并让 OneDrive 反复同步生成-删除记录。这里把被测文件复制到系统临时目录的
+# 独立副本中执行，结束时清理 —— 仓库里不再产生沙箱产物。
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/vps-init-selftest.XXXXXX")" || { echo "创建临时目录失败，终止"; exit 1; }
+_cleanup() { cd "$REPO" 2>/dev/null || cd /; command rm -rf -- "$WORK" >/dev/null 2>&1 || true; }
+trap _cleanup EXIT
+mkdir -p "$WORK/.selftest" "$WORK/web" "$WORK/.githooks"
+cp vps-init.sh overview.md README.md "$WORK/" || exit 1
+cp .selftest/*.sh "$WORK/.selftest/" || exit 1
+[[ -f web/index.html ]] && { cp web/index.html "$WORK/web/" || exit 1; }
+[[ -f .githooks/pre-commit ]] && { cp .githooks/pre-commit "$WORK/.githooks/" || true; }
+cd "$WORK" || exit 1
 
 rc=0
 SKIPPED=()

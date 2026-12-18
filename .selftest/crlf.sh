@@ -29,7 +29,7 @@ if [[ -z "$PY" ]]; then
 fi
 
 "$PY" - <<'PYEOF'
-import os, re, subprocess, sys, tempfile
+import atexit, os, re, shutil, subprocess, sys, tempfile
 
 ROOT = os.getcwd()
 SRC = os.path.join(ROOT, "vps-init.sh")
@@ -71,6 +71,8 @@ b = [strip_comment(x) for x in body]
 check("剥注释后 CRLF 版 == LF 版（解析等价）", a == b)
 
 work = tempfile.mkdtemp(prefix="crlf_")
+# 运行结束（含异常/断言失败）自动回收临时目录：此前每次运行都在 /tmp 留下约 1MB 的 crlf_* 目录
+atexit.register(shutil.rmtree, work, True)
 env = dict(os.environ); env["TMPDIR"] = work
 blk = block(lf)
 
