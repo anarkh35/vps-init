@@ -2,6 +2,10 @@
 # 冒烟测试：用桩程序模拟 Debian 环境，跑通全部 9 个模块，捕获变量未定义/流程错误
 # 不修改任何真实系统路径，全部落在 .selftest/ 下
 set -uo pipefail
+
+# 单层直接执行时自动转到系统临时目录副本（见 relocate.sh）；all.sh 内已复制过，不再重复
+source "$(dirname "${BASH_SOURCE[0]}")/relocate.sh"
+selftest_relocate_if_needed "$0" "$@"
 cd "$(dirname "$0")/.." || exit 1
 
 T=".selftest"

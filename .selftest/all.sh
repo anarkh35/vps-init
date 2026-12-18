@@ -18,7 +18,7 @@ cd "$REPO" || exit 1
 # 仓库常位于 OneDrive：同步/杀软会锁文件，Windows 回收站包装器也可能删除失败（trash-failed），
 # 造成随机假红并让 OneDrive 反复同步生成-删除记录。这里把被测文件复制到系统临时目录的
 # 独立副本中执行，结束时清理 —— 仓库里不再产生沙箱产物。
-WORK="$(mktemp -d "${TMPDIR:-/tmp}/vps-init-selftest.XXXXXX")" || { echo "创建临时目录失败，终止"; exit 1; }
+WORK="$(mktemp -d "/tmp/vps-init-selftest.XXXXXX")" || { echo "创建临时目录失败，终止"; exit 1; }
 _cleanup() { cd "$REPO" 2>/dev/null || cd /; command rm -rf -- "$WORK" >/dev/null 2>&1 || true; }
 trap _cleanup EXIT
 mkdir -p "$WORK/.selftest" "$WORK/web" "$WORK/.githooks"
@@ -27,6 +27,8 @@ cp .selftest/*.sh "$WORK/.selftest/" || exit 1
 [[ -f web/index.html ]] && { cp web/index.html "$WORK/web/" || exit 1; }
 [[ -f .githooks/pre-commit ]] && { cp .githooks/pre-commit "$WORK/.githooks/" || true; }
 cd "$WORK" || exit 1
+# 标记「已在临时副本内」：各层脚本据此不再二次转移，直接在本 WORK 里跑
+export VPS_INIT_SELFTEST_WORK=1
 
 rc=0
 SKIPPED=()
@@ -36,7 +38,7 @@ stage() { # stage <显示名> <命令...>
     local name="$1"; shift
     echo
     echo "################ ${name} ################"
-    local log; log="$(mktemp "${TMPDIR:-/tmp}/.vps-init.allstage.XXXXXX")"
+    local log; log="$(mktemp "/tmp/.vps-init.allstage.XXXXXX")"
     if "$@" | tee "$log"; then
         if grep -q '^RESULT: SKIP' "$log"; then
             echo "---- ${name} 跳过（缺依赖，断言未执行，不计入通过）----"

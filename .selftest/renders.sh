@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 # 端到端渲染回归：走真实 CLI 入口（参数解析 → 渲染），对 stdout 做 JSON 校验与字段断言。
 # 只在 --print-config / --print-outbounds 两个离线路径上跑，不触碰系统。
+
+# 单层直接执行时自动转到系统临时目录副本（见 relocate.sh）；all.sh 内已复制过，不再重复
+source "$(dirname "${BASH_SOURCE[0]}")/relocate.sh"
+selftest_relocate_if_needed "$0" "$@"
+SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SCRIPT="$SELF/../vps-init.sh"
 # 渲染回归必须可离线、可重复：不查 GeoIP（否则每次渲染都要等外网，且结果随机房漂移）

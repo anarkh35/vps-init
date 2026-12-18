@@ -14,6 +14,10 @@
 #
 # 用法： bash .selftest/crlf.sh
 set -uo pipefail
+
+# 单层直接执行时自动转到系统临时目录副本（见 relocate.sh）；all.sh 内已复制过，不再重复
+source "$(dirname "${BASH_SOURCE[0]}")/relocate.sh"
+selftest_relocate_if_needed "$0" "$@"
 cd "$(dirname "$0")/.." || exit 1
 
 PY=""

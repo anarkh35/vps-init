@@ -39,7 +39,7 @@ fi
 if [[ -f .selftest/all.sh ]]; then
     # 一次跑、两次判：全量回归要十几分钟，此前第二遍只为了 grep「层跳过」标记，
     # 白白把提交门槛拖到 ~35 分钟。tee 留日志，rc 与 SKIP 标记都从同一份输出判。
-    _pc_log="$(mktemp "${TMPDIR:-/tmp}/.vps-init.precommit.XXXXXX")"
+    _pc_log="$(mktemp "/tmp/.vps-init.precommit.XXXXXX")"
     if ! bash .selftest/all.sh 2>&1 | tee "$_pc_log"; then
         echo "[pre-commit] ✗ 六层自检未通过，已拒绝提交"
         rm -f "$_pc_log"

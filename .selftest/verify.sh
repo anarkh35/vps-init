@@ -3,6 +3,10 @@
 # 不依赖 python / jq：需要"执行参数解析后再读全局变量"的场景，改用 source 一个 runner 实现
 # （vps-init.sh 末尾有"只有被直接执行才跑 main"的守卫，source 它只会应用默认值 + 解析参数 + 定义函数）。
 set -uo pipefail
+
+# 单层直接执行时自动转到系统临时目录副本（见 relocate.sh）；all.sh 内已复制过，不再重复
+source "$(dirname "${BASH_SOURCE[0]}")/relocate.sh"
+selftest_relocate_if_needed "$0" "$@"
 cd "$(dirname "$0")/.." || exit 1
 T=".selftest"
 VBIN="$PWD/$T/verifybin"

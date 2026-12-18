@@ -753,3 +753,7 @@ bash vps-init.sh --self-test    # 内置自检：只读、不联网、不写系�
 bash .selftest/all.sh           # 完整七层：内置 → 冒烟 → 定向 → 单元 → 渲染 → CRLF → 边界模糊
 bash .selftest/crlf.sh          # 单独跑 CRLF 回归（自愈块结构 + 机制端到端）
 ```
+
+> 七层与六个单层脚本（`run/verify/unit/renders/crlf/fuzz`）都自动把被测文件复制到系统 `/tmp`
+> 的独立副本里执行，结束即删（含临时沙箱/日志），仓库内不落任何测试产物，避免 OneDrive
+> 同步/杀软锁文件导致随机假红。排障需就地执行时可设 `VPS_INIT_SELFTEST_INPLACE=1`。

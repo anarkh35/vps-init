@@ -7125,7 +7125,7 @@ self_test() {
     # 抽成局部辅助函数，避免在断言字符串里嵌套引号 + 命令替换被 shell 解析破坏。
     # 用子 shell 函数体（(...) 而不是 {...}）：stub 的 ask / save_state 不能污染后面的真实断言。
     _st_ask_probe_noask() (
-        local h="${TMPDIR:-/tmp}/ask-hit.$$" r=""
+        local h="/tmp/ask-hit.$$" r=""
         rm -f "$h"
         ask() { : > "$h"; printf 'x'; }
         ASSUME_YES=1; ask_client_domains >/dev/null 2>&1

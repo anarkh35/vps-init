@@ -8,6 +8,10 @@
 # 前置： 仅 bash；JSON 校验需要 python/python3，缺省时跳过该子项（输出 RESULT: SKIP，
 #        整层仍执行崩溃检查，不会假绿）。
 set -uo pipefail
+
+# 单层直接执行时自动转到系统临时目录副本（见 relocate.sh）；all.sh 内已复制过，不再重复
+source "$(dirname "${BASH_SOURCE[0]}")/relocate.sh"
+selftest_relocate_if_needed "$0" "$@"
 SELF="$(cd "$(dirname "$0")" && pwd)"
 SCRIPT="$SELF/../vps-init.sh"
 cd "$SELF/.." || exit 1

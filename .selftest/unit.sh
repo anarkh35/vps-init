@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 # 单元测试台：直接 source 真实脚本（vps-init.sh 末尾有"只被直接执行才跑 main"的守卫），
 # 不再用 `head -n -1` 剪出来的 lib.sh 副本 —— 副本一旦漂移，测的就不是要发布的那个文件。
+
+# 单层直接执行时自动转到系统临时目录副本（见 relocate.sh）；all.sh 内已复制过，不再重复
+source "$(dirname "${BASH_SOURCE[0]}")/relocate.sh"
+selftest_relocate_if_needed "$0" "$@"
+SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SELF/../vps-init.sh"
 # 被测脚本自带 set -Eeuo pipefail。作为测试台，这里必须关掉 -e：
@@ -1721,6 +1726,24 @@ chk "debconf 桩被显式覆盖消费 stdin" '1' \
     "$( grep -cF 'bin/debconf-set-selections' "$SELF/stubs.sh" )"
 chk "debconf 覆盖桩带 cat >/dev/null" '1' \
     "$( grep -cF 'cat >/dev/null\nexit 0' "$SELF/stubs.sh" )"
+
+echo "=========== T62 单层脚本临时目录副本护栏 ==========="
+chk "relocate.sh 定义重定位函数" '1' \
+    "$( grep -c '^selftest_relocate_if_needed()' "$SELF/relocate.sh" )"
+chk "六层脚本均挂载重定位护栏" '6' \
+    "$( grep -l 'selftest_relocate_if_needed \"\$0\" \"\$@\"' "$SELF"/{run,verify,unit,renders,crlf,fuzz}.sh | wc -l | tr -d ' ' )"
+chk "all.sh 导出副本守卫变量" '1' \
+    "$( grep -c 'export VPS_INIT_SELFTEST_WORK=1' "$SELF/all.sh" )"
+chk "重定位在 WORK 内外都防递归" '1' \
+    "$( grep -c 'VPS_INIT_SELFTEST_WORK:-} == 1' "$SELF/relocate.sh" )"
+chk "提供就地执行逃生阀" '2' \
+    "$( grep -c 'VPS_INIT_SELFTEST_INPLACE' "$SELF/relocate.sh" )"
+chk "重定位会复制被测文件与文档" '1' \
+    "$( grep -c 'cp "$repo/vps-init.sh" "$repo/overview.md" "$repo/README.md"' "$SELF/relocate.sh" )"
+chk "退出时回收临时目录" '2' \
+    "$( grep -c 'command rm -rf -- "$work"' "$SELF/relocate.sh" )"
+chk "临时目录模板固定 POSIX /tmp（避免 MSYS 盘符路径删不掉）" '2' \
+    "$( grep -c 'mktemp -d "/tmp/vps-init-selftest.XXXXXX"' "$SELF/relocate.sh" "$SELF/all.sh" | grep -c ':1$' )"
 
 echo
 echo "================================================"
