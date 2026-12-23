@@ -1033,7 +1033,7 @@ chk "pre-commit 只调用一次 all.sh" '1' \
     "$( grep -c 'bash \.selftest/all\.sh' "$SELF/../.githooks/pre-commit" )"
 # --rotate-secrets 不动 Reality 密钥与自签证书，摘要文案不得写成「重新生成全套」
 chk "轮换模式有专属凭据文案（Reality 密钥/证书不变）" '1' \
-    "$( grep -c '仅轮换 UUID / short_id / hy2 密码 / obfs 密码' "$SELF/../vps-init.sh" )"
+    "$( grep -c 'info "--rotate-secrets：只轮换各协议会话凭据' "$SELF/../vps-init.sh" )"
 
 # ---- T28 Round O 补丁：形状校验清缓存副本 / NAT 分支 v6 门控 / 回滚只删新建文件 ----
 # 校验失败只删目标文件不够：fetch_file 还把内容存进了 fetch_cache_path 副本，
@@ -1320,7 +1320,7 @@ chk "服务端入站按协议门控" '5' \
     "$( declare -f render_config | grep -c 'protocol_enabled' )"
 chk "客户端出站按协议门控" '5' \
     "$( declare -f render_client_outbounds | grep -c 'protocol_enabled' )"
-chk "防火墙按协议门控" '11' \
+chk "防火墙按协议门控（含跳跃仅在启用 hy2 时生效）" '14' \
     "$( declare -f m_firewall | grep -c 'protocol_enabled' )"
 chk "摘要节点段按协议门控" '15' \
     "$( declare -f m_summary | grep -c 'protocol_enabled' )"
@@ -1330,7 +1330,7 @@ chk "功能向导存在且仅在 tty 下触发" '2' \
     "$( declare -f interactive_feature_wizard | grep -c 'stdin_is_tty\|ASSUME_YES' )"
 chk "向导在 NAT 向导之前调用" '1' \
     "$( declare -f main | grep -c 'interactive_feature_wizard' )"
-chk "协议可选 vless/hy2" '6' \
+chk "协议可选 vless/hy2" '8' \
     "$( declare -f interactive_feature_wizard | grep -cE 'vless|hy2' )"
 chk "tcpfit 可选一键调优" '1' \
     "$( declare -f interactive_feature_wizard | grep -c 'TCPFIT_APPLY=oneclick' )"
@@ -1368,7 +1368,7 @@ chk "AnyTLS 接入防火墙" '2' \
     "$( declare -f m_firewall | grep -c 'ANYTLS_PORT' )"
 chk "AnyTLS 接入 NAT 端口清单" '1' \
     "$( declare -f apply_nat_adaptation | grep -c 'ANYTLS_PORT' )"
-chk "向导可选 AnyTLS" '3' \
+chk "向导可选 AnyTLS" '4' \
     "$( declare -f interactive_feature_wizard | grep -cF 'anytls' )"
 chk "AnyTLS 凭据轮换" '1' \
     "$( declare -f rotate_session_credentials | grep -c 'ANYTLS_PW' )"
@@ -1452,7 +1452,7 @@ chk "帮助包含 --tui" '1' \
     "$( grep -c -- '--tui                 打开终端图形面板' "$SELF/../vps-init.sh" )"
 
 echo "=========== T48 TUI 优化 / 保留凭据 ==========="
-chk "--preserve-secrets 只补缺失凭据" '1' \
+chk "--preserve-secrets 保留与轮换分支都在模块6（含证书保留）" '4' \
     "$( declare -f m_singbox | grep -c 'PRESERVE_SECRETS' )"
 chk "TUI 协议面板使用保留凭据" '1' \
     "$( declare -f tui_protocols | grep -c 'preserve-secrets' )"
@@ -1464,8 +1464,8 @@ chk "TUI 部署面板可选 keep/new" '1' \
     "$( declare -f tui_deploy | grep -c 'config-mode' )"
 chk "TUI 标题显示服务状态" '1' \
     "$( declare -f run_tui | grep -c 'sing-box: ' )"
-chk "帮助包含 --preserve-secrets" '4' \
-    "$( grep -c -- '--preserve-secrets' "$SELF/../vps-init.sh" )"
+chk "帮助包含 --preserve-secrets" '1' \
+    "$( grep -c -- '^  --preserve-secrets ' "$SELF/../vps-init.sh" )"
 
 echo "=========== T49 NAT 多网卡 ==========="
 chk "显式 bind 地址优先（v4）" '10.9.9.9' \
@@ -1476,7 +1476,7 @@ chk "容器网卡识别" '1' \
     "$( bash -c 'source "$1" >/dev/null 2>&1; iface_is_virtual docker0 && echo 1 || echo 0' _ "$SELF/../vps-init.sh" )"
 chk "物理网卡不误判" '0' \
     "$( bash -c 'source "$1" >/dev/null 2>&1; iface_is_virtual eth0 && echo 1 || echo 0' _ "$SELF/../vps-init.sh" )"
-chk "CLI 提供 bind 地址覆盖" '4' \
+chk "CLI 提供 bind 地址覆盖（含校验错误提示）" '6' \
     "$( grep -c -- '--bind-addr-v' "$SELF/../vps-init.sh" )"
 
 echo "=========== T50 Komari 探针 ==========="
@@ -1619,8 +1619,8 @@ chk "tuic 链接带 udp_relay_mode" '1' \
     "$( CERT_CN='bing.com'; NODE_IPS=('1.2.3.4'); T_TUIC=('n1'); TUIC_UUID='u'; TUIC_PW='p'; CLIENT_DOMAIN=''; CLIENT_DOMAIN_V4=''; CLIENT_DOMAIN_V6=''; FORCE_IP=1; NAT_ACTIVE=0; \
         tuic_link_for 0 | grep -c 'udp_relay_mode=native' )"
 # doctor/status 按协议门控：只跑 ss/tuic 的机器不应因 Reality/hy2 为空报 fail
-# 5 处凭据 + 5 处端口 + 1 处证书检查，共 11 处协议门控
-chk "doctor 检查按协议门控" '11' \
+# 5 处凭据 + 6 处端口（ss 含 TCP+UDP）+ 1 处证书 + 跳跃检查，共 13 处协议门控
+chk "doctor 检查按协议门控" '13' \
     "$( declare -f cmd_doctor | grep -c 'protocol_enabled vless\|protocol_enabled hy2\|protocol_enabled anytls\|protocol_enabled ss\|protocol_enabled tuic' )"
 chk "status JSON 端口含新协议" '3' \
     "$( declare -f cmd_status_json | grep -o 'j_lit anytls\|j_lit ss\|j_lit tuic' | wc -l | tr -d ' ' )"
@@ -1641,8 +1641,8 @@ chk "防火墙声明关闭时不开放整段 UDP / 不 DNAT" '1' \
     "$( declare -f m_firewall | grep -c '端口跳跃未启用（默认）' )"
 chk "防火墙仅在 HOP_RANGE 非空时放行与 DNAT" '2' \
     "$( declare -f m_firewall | grep -c '\-n \$HOP_RANGE && \$hop_fw -eq 1' )"
-chk "交互向导询问端口跳跃（默认否）" '1' \
-    "$( declare -f interactive_feature_wizard | grep -c 'Hysteria2 端口跳跃（整段 UDP 放行 + DNAT；默认关闭）？" n' )"
+chk "交互向导询问端口跳跃（默认沿用现状：未开启时默认否）" '1' \
+    "$( declare -f interactive_feature_wizard | grep -c 'Hysteria2 端口跳跃（整段 UDP 放行 + DNAT；默认关闭）？" "$_hop_def"' )"
 chk "TUI 提供端口跳跃面板" '1' \
     "$( declare -f run_tui | grep -c 'tui_hop' )"
 chk "TUI 端口跳跃面板三选项（开/自定义/关）" '3' \
@@ -1660,7 +1660,7 @@ chk "文档无「默认端口 + 跳跃」旧表述" '0' \
 chk "向导仅在启用 hy2 时询问端口跳跃" '1' \
     "$( declare -f interactive_feature_wizard | grep -c 'if ! protocol_enabled hy2' )"
 # TUI 面板：未启用 hy2 时给出提示
-chk "TUI 跳跃面板提示未启用 hy2 不生效" '1' \
+chk "TUI 跳跃面板提示未启用 hy2 不生效" '2' \
     "$( declare -f tui_hop | grep -c '开启跳跃不会生效' )"
 # TUI 应用后按退出码如实提示，不谎报已应用
 chk "TUI 应用跳跃失败时提示未完成" '2' \
@@ -1744,6 +1744,68 @@ chk "退出时回收临时目录" '2' \
     "$( grep -c 'command rm -rf -- "$work"' "$SELF/relocate.sh" )"
 chk "临时目录模板固定 POSIX /tmp（避免 MSYS 盘符路径删不掉）" '2' \
     "$( grep -c 'mktemp -d "/tmp/vps-init-selftest.XXXXXX"' "$SELF/relocate.sh" "$SELF/all.sh" | grep -c ':1$' )"
+
+echo "=========== T63 凭据轮换/保留与 keep 协议恢复 ==========="
+# 新协议凭据必须同属 CRED_KEYS：否则「生成新配置」不会轮换它们，旧客户端仍可用
+chk "CRED_KEYS 含全部新协议凭据" '4' \
+    "$( { for k in ANYTLS_PW SS_PW TUIC_UUID TUIC_PW; do [[ " ${CRED_KEYS[*]} " == *" ${k} "* ]] && echo 1; done; } | wc -l | tr -d ' ' )"
+chk "regen_credentials 1 清空 AnyTLS/SS/TUIC 凭据" '|||' \
+    "$( ANYTLS_PW=a; SS_PW=b; TUIC_UUID=c; TUIC_PW=d; regen_credentials 1 >/dev/null 2>&1; printf '%s|%s|%s|%s' "$ANYTLS_PW" "$SS_PW" "$TUIC_UUID" "$TUIC_PW" )"
+# --preserve-secrets 分支不得落入 regen_credentials（否则旧客户端全部失效）
+chk "PRESERVE_SECRETS 分支跳过 regen 并清零轮换标记" '2' \
+    "$( declare -f m_singbox | grep -c 'CRED_ROTATED=0' )"
+chk "PRESERVE_SECRETS 独立分支跳过 regen" '1' \
+    "$( declare -f m_singbox | grep -cF 'if [[ ${PRESERVE_SECRETS:-0} -eq 1 ]]; then' )"
+# keep 恢复链纳入 PROTOCOLS，且协议一致性检查覆盖全部 5 种协议
+chk "restore_server_params_for_keep 恢复 PROTOCOLS" '1' \
+    "$( declare -f restore_server_params_for_keep | grep -c 'BIND_ALL PROTOCOLS' )"
+chk "keep 协议一致性检查覆盖 5 种协议" '1' \
+    "$( declare -f m_genconfig | grep -c 'for _pt in vless hy2 anytls ss tuic;' )"
+chk "keep 不一致告警列出五协议差异" '2' \
+    "$( declare -f m_genconfig | grep -c '_mismatch+=' )"
+chk "监听信息按启用协议门控（模块8）" '1' \
+    "$( declare -f m_genconfig | grep -c '启用协议监听' )"
+chk "状态页监听信息按启用协议门控" '1' \
+    "$( declare -f show_status | grep -c '未启用代理协议' )"
+chk "outbounds 顺序文案与实现一致" '1' \
+    "$( grep -c 'vless → hy2 → anytls → ss → tuic' "$SELF/../vps-init.sh" )"
+chk "文档顺序说明与实现一致" '1' \
+    "$( grep -c 'vless → hy2 → anytls → ss → tuic' "$SELF/../overview.md" )"
+
+echo "=========== T64 多协议端口/跳段/状态机收尾 ==========="
+chk "SS2022 端口唯一性含 UDP" '1' \
+    "$( declare -f validate_port_uniqueness | grep -c 'udp:${SS_PORT}:ss' )"
+chk "端口预检含 SS2022 UDP" '1' \
+    "$( declare -f check_port_conflicts | grep -c 'udp:${SS_PORT}:ss' )"
+chk "ss 与 hy2 同 UDP 端口被拒" '1' \
+    "$( PROTOCOLS='ss,hy2'; SS_PORT=16407; HY2_PORT=16407; VLESS_PORT=443; ANYTLS_PORT=8444; TUIC_PORT=8446; SSH_PORT=22; FALLBACK_PORT=8443; MOD_ON=(1 1 1 1 1 1 1 1 1 1); \
+        ( validate_port_uniqueness ) >/dev/null 2>&1; [[ $? -ne 0 ]] && echo 1 || echo 0 )"
+chk "keep 恢复链含新协议端口" '1' \
+    "$( declare -f restore_server_params_for_keep | grep -c 'PROTOCOLS ANYTLS_PORT SS_PORT TUIC_PORT' )"
+chk "未启用 hy2 时清空跳跃范围" '1' \
+    "$( PROTOCOLS='vless'; HOP_RANGE='30000:50000'; VLESS_PORT=443; HY2_PORT=16407; ANYTLS_PORT=8444; SS_PORT=8445; TUIC_PORT=8446; FALLBACK_PORT=8443; SSH_PORT=22; \
+        ( validate_settings >/dev/null 2>&1; [[ -z $HOP_RANGE ]] && echo 1 || echo 0 ) )"
+chk "跳跃范围与其他 UDP 端口重叠会告警" '2' \
+    "$( PROTOCOLS='vless,hy2,ss,tuic'; HOP_RANGE='8440:8450'; VLESS_PORT=443; HY2_PORT=16407; ANYTLS_PORT=8444; SS_PORT=8445; TUIC_PORT=8446; FALLBACK_PORT=8443; SSH_PORT=22; \
+        ( validate_settings ) 2>&1 | grep -cE 'tuic 端口|ss 的 UDP 端口' )"
+chk "卸载无条件删新协议放行" '0' \
+    "$( declare -f cmd_uninstall | grep -c 'protocol_enabled anytls\|protocol_enabled ss\|protocol_enabled tuic' )"
+chk "卸载清扫历史整段放行" '1' \
+    "$( declare -f cmd_uninstall | grep -c '残留端口跳跃放行' )"
+chk "node-add 强制 new 并保留已有凭据" '2' \
+    "$( declare -f apply_node_op | grep -cE 'RERUN_MODE=new|PRESERVE_SECRETS=1' )"
+chk "preserve 模式同样保留自签证书" '1' \
+    "$( declare -f m_singbox | grep -c 'ROTATE_SECRETS:-0} -eq 1 || ${PRESERVE_SECRETS:-0} -eq 1 ) && -s ${SB_DIR}/cert.crt' )"
+chk "status JSON 含 protocols 与三协议凭据字段" '4' \
+    "$( declare -f cmd_status_json | grep -oE 'protocols|anytls_password|ss_password|tuic_credentials' | wc -l | tr -d ' ' )"
+chk "rotate-secrets 带跳跃参数会告警模块3未同步" '1' \
+    "$( grep -c '端口跳跃参数会写入 state 与客户端交付，但防火墙规则不会同步' "$SELF/../vps-init.sh" )"
+chk "NAT 向导 SSH 守卫用到本次映射" '1' \
+    "$( declare -f interactive_nat_wizard | grep -c '_m == ssh=' )"
+chk "交互向导协议默认值取现状" '1' \
+    "$( declare -f interactive_feature_wizard | grep -cF '_defp+="${_defp:+,}1"' )"
+chk "帮助补齐新协议端口与协议开关" '1' \
+    "$( grep -c '^  --protocols LIST' "$SELF/../vps-init.sh" )"
 
 echo
 echo "================================================"

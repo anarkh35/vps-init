@@ -16,7 +16,7 @@
 # >>> CRLF-SELFHEAL-BEGIN #
 if [ -z "${BASH_VERSION:-}" ]; then exec bash "$0" "$@"; fi #
 if [ -n "${BASH_VERSION:-}" ] && grep -q $'\r' "$0" 2>/dev/null; then #
-  _crlf_clean="${TMPDIR:-/tmp}/.vps-init.crlf.$$" #
+  _crlf_clean="$(mktemp "/tmp/.vps-init.crlf.XXXXXX" 2>/dev/null)" #
   export _VPSINIT_CLEAN="$_crlf_clean" #
   if tr -d '\r' < "$0" > "$_crlf_clean" 2>/dev/null; then #
     exec bash "$_crlf_clean" "$@" #
@@ -33,7 +33,7 @@ fi #
 # vps-init.sh  —  Debian 12/13 新 VPS 开荒一键配置
 #
 # 覆盖：系统基线 / SSH 加固 / iptables 防火墙 / fail2ban /
-#       TCP 调优（仅安装 tcpfit，调优手动执行） / sing-box / Reality 回落站 / 配置生成 / 交付汇总
+#       TCP 调优（安装 tcpfit 并自动调优，--no-tcpfit-apply 可仅安装） / sing-box / Reality 回落站 / 配置生成 / 交付汇总
 #
 # 用法：
 #   bash vps-init.sh                      # 交互式菜单
@@ -113,7 +113,11 @@ vpsinit_cleanup_tmps() {
 apply_only_features() {
     [[ -n ${ONLY_FEATURES:-} ]] || return 0
     local tok out=""
-    for tok in ${ONLY_FEATURES//,/ }; do
+    local -a _toks
+    IFS=',' read -r -a _toks <<< "$ONLY_FEATURES"
+    for tok in "${_toks[@]}"; do
+        tok="${tok// /}"
+        [[ -n $tok ]] || continue
         case $tok in
             base) out+="1,";;
             ssh) out+="2,";;
@@ -131,6 +135,9 @@ apply_only_features() {
         esac
     done
     out="${out%,}"
+    if [[ -z $out && ${ONLY_KEEPALIVE:-0} -ne 1 ]]; then
+        die "--only 未解析出任何有效功能（收到: ${ONLY_FEATURES}）；可用: base,ssh,firewall,fail2ban,tcpfit,singbox,reality,config,summary,sub,keepalive,probe,all"
+    fi
     [[ -z $out || -z ${MODULES_ARG:-} ]] || die "--only 与 --modules 不能同时使用"
     [[ -z $out ]] || MODULES_ARG="$out"
 }
@@ -151,21 +158,34 @@ apply_node_op() {
         PROTOCOLS="$out"
     fi
     CLI_SET[PROTOCOLS]=1
-    [[ -n ${MODULES_ARG:-} ]] || ONLY_FEATURES="singbox"
-    [[ -n ${ONLY_FEATURES:-} ]] || MODULES_ARG="3,6,8,9"
+    # 协议增删必须重写配置：不设 RERUN_MODE=new 时，已有部署落入默认 keep，
+    # 协议选择会被状态恢复链打回，命令静默无效。keep 与「改配置」语义互斥。
+    if [[ ${RERUN_MODE_CLI:-} == keep ]]; then
+        die "--node-${NODE_OP} 需要重写配置，不能与 --keep-config 同用（请去掉 --keep-config 或改用 --new-config）"
+    fi
+    RERUN_MODE=new
+    # 增删协议只补新协议缺失的凭据，不轮换已有协议凭据（旧客户端继续可用）；
+    # 显式 --rotate-secrets 时仍按轮换处理
+    [[ ${ROTATE_SECRETS:-0} -eq 1 ]] || PRESERVE_SECRETS=1
+    # 协议增删必须含模块 3（防火墙同步）/6/8/9：覆盖用户显式 --modules/--only 前必须留痕
+    if [[ -n ${MODULES_ARG:-} || -n ${ONLY_FEATURES:-} ]]; then
+        warn "--node-${NODE_OP} 需要重跑模块 3,6,8,9：本次 --modules/--only（${MODULES_ARG:-}${ONLY_FEATURES:-}）已调整为 3,6,8,9"
+    fi
+    ONLY_FEATURES=""
+    MODULES_ARG="3,6,8,9"
 }
 
 # 节点清单（只读）：协议 / 端口 / 每族端口策略
 show_node_list() {
-    printf '协议      : %s\n' "${PROTOCOLS:-}"
+    printf '协议      : %s\n' "${PROTOCOLS,,}"
     printf '端口      : vless %s / hy2 %s / anytls %s / ss %s / tuic %s\n' "$VLESS_PORT" "$HY2_PORT" "$ANYTLS_PORT" "$SS_PORT" "$TUIC_PORT"
     printf 'Reality   : %s -> %s:%s\n' "$REALITY_SNI" "$REALITY_DEST" "$REALITY_DEST_PORT"
     printf 'NAT       : v4 %s / v6 %s\n' "$(family_state_desc 4)" "$(family_state_desc 6)"
     printf '节点链接  : bash vps-init.sh --print-outbounds（或查看 /root/vps-init.info）\n'
 }
 
-# 协议选择：vless / hy2 / anytls
-protocol_enabled() { [[ ",${PROTOCOLS:-vless,hy2}," == *",$1,"* ]]; }
+# 协议选择：vless / hy2 / anytls / ss / tuic
+protocol_enabled() { [[ ",${PROTOCOLS-vless,hy2}," == *",$1,"* ]]; }
 # 版本比较：a >= b。用 sort -V 而非字符串比较（1.9.0 < 1.12.0 但字符串更大）
 version_ge() { [[ ${1:-0} == "$(printf '%s\n%s\n' "${1:-0}" "${2:-0}" | sort -V | tail -1)" ]]; }
 
@@ -189,6 +209,7 @@ validate_protocols() {
         [[ ,$seen, == *,$p,* ]] && die "--protocols 有重复项: $p"
         seen+="${seen:+,}$p"
     done
+    [[ -n $seen ]] || die "--protocols 至少包含一个协议（收到: $PROTOCOLS）"
     PROTOCOLS="$seen"
 }
 # 端口占用预检：排除本脚本自己的 sing-box / caddy（重跑时端口本来就该被它们占着）
@@ -196,7 +217,7 @@ port_owner() { # <tcp|udp> <port>
     local proto="$1" port="$2" flag="-lntup"
     [[ $proto == udp ]] && flag="-lnup"
     command -v ss >/dev/null 2>&1 || { printf ''; return 0; }
-    ss -H "$flag" 2>/dev/null | awk -v p=":${port}$" '$4 ~ p {print $NF; exit}'
+    ss -H "$flag" 2>/dev/null | awk -v p=":${port}$" '$4 ~ p {o=$NF} END {if (o) print o}'
 }
 check_port_conflicts() {
     [[ ${PORT_CHECK:-1} -eq 1 ]] || return 0
@@ -206,6 +227,7 @@ check_port_conflicts() {
     protocol_enabled hy2 && items+=("udp:${HY2_PORT}:hy2")
     protocol_enabled anytls && items+=("tcp:${ANYTLS_PORT}:anytls")
     protocol_enabled ss && items+=("tcp:${SS_PORT}:ss")
+    protocol_enabled ss && items+=("udp:${SS_PORT}:ss")
     protocol_enabled tuic && items+=("udp:${TUIC_PORT}:tuic")
     [[ ${MOD_ON[6]:-0} -eq 1 || ${MOD_ON[7]:-0} -eq 1 ]] && items+=("tcp:${FALLBACK_PORT}:fallback")
     for proto in "${items[@]}"; do
@@ -223,7 +245,7 @@ check_port_conflicts() {
             die "端口预检未通过：请释放端口、改用其它端口，或显式加 --ignore-port-conflict"
         fi
     else
-        info "端口预检通过：vless/hy2/fallback 均未被其它进程占用"
+        info "端口预检通过：已启用协议端口与 fallback 均未被其它进程占用"
     fi
 }
 # 保活推荐：≤512MB 内存、或 NAT 机型（宿主回收/端口受限）时默认开启
@@ -853,11 +875,30 @@ usage() {
   --reality-dest HOST   公共站点握手目标（默认 www.microsoft.com；本地回落时自动用 127.0.0.1）
                         只填主机名/IP，不要带端口（端口用 --reality-dest-port）
   --reality-dest-port N 公共站点握手端口（默认 443；本地回落时自动用 --fallback-port）
-  --cert-cn HOST        Hysteria2 自签证书 CN / 客户端 server_name（默认 bing.com）
+  --cert-cn HOST        自签证书 CN / 客户端 server_name（用于 hy2 / anytls / tuic，默认 bing.com）
   --web-page PATH       自定义伪装站 index.html（默认使用内置的「青山·一屏山色」页面）
   --vless-port N        VLESS-Reality 端口（默认 443）
   --hy2-port N          Hysteria2 端口（默认 16407）
+  --anytls-port N       AnyTLS 端口（默认 8444）
+  --ss-port N           Shadowsocks 2022 端口（默认 8445，同时监听 TCP+UDP）
+  --tuic-port N         TUIC 端口（默认 8446，UDP）
   --fallback-port N     Caddy 回落端口（默认 8443）
+  --protocols LIST      启用协议（默认 vless,hy2；可选 vless / hy2 / anytls / ss / tuic，逗号分隔）
+  --node-add PROTO      启用某协议并重跑模块 3/6/8/9（重写配置；保留已有凭据，仅补新协议凭据）
+  --node-del PROTO      停用某协议并重跑模块 3/6/8/9（至少保留一个协议）
+  --check-ports / --no-check-ports   安装前做 / 跳过端口占用预检（默认做）
+  --ignore-port-conflict             端口被占用时仅告警继续，不中止
+  --tcpfit-apply [MODE] tcpfit 调优方式：auto / on / off / oneclick / force（无值=on）
+                        默认 auto：首次/未调优时自动执行 tcpfit tune；off（或 --no-tcpfit-apply）只安装不调优
+  --no-tcpfit-apply     不自动调优，仅安装 tcpfit
+  --tcpfit-force        强制重跑自动调优
+  --tcpfit-oneclick     交互终端下运行 tcpfit 一键向导（约 10 分钟）
+  --keepalive MODE      sing-box 保活：auto / on / off
+  --only FEATURES       只跑指定功能（base,ssh,firewall,fail2ban,tcpfit,singbox,reality,config,summary,sub,probe,keepalive,all）
+  --node-list           只读列出当前协议 / 端口 / NAT 策略
+  --probe-endpoint URL  探针（Komari）上报地址；--probe-token 为节点 Token
+  --probe-rotate-day N  探针 Token 轮换日（1-31）
+  --skip-done / --rerun-done         已执行过的可选功能：跳过（默认）/ 强制重跑
   --hop                开启 Hysteria2 端口跳跃（默认范围 30000:50000，同步下发防火墙放行与 DNAT）
   --hop-range A:B      开启端口跳跃并指定范围（默认关闭；开启后客户端用跳跃段、防火墙同步放行）
   --no-hop              关闭端口跳跃（默认），客户端只连单个 hy2 端口，防火墙不开放跳跃段
@@ -937,8 +978,8 @@ usage() {
                         防火墙关键规则 / 证书与指纹 / 客户端域名解析 / NAT 端口清单；
                         有异常时退出码 1
   --json                与 --status / --doctor 搭配：输出机器可读 JSON（便于面板/脚本解析）
-  --rotate-secrets      快速换钥匙：只跑模块 6/8/9——轮换 UUID / short_id / hy2 密码 /
-                        obfs 密码并重写配置与客户端交付、重启 sing-box
+  --rotate-secrets      快速换钥匙：只跑模块 6/8/9——轮换各协议会话凭据（UUID / short_id /
+                        hy2 / obfs / AnyTLS / SS2022 / TUIC）并重写配置与客户端交付、重启 sing-box
                         （Reality 密钥与证书不变）；现有客户端全部作废，需重新导入。
                         同时给 --modules 会被覆盖并告警；与 --keep-config 互斥（报错）
   --uninstall           干净下线代理：停用并移除 sing-box、删除配置与证书及 /root 交付文件、
@@ -1352,6 +1393,7 @@ ssh_access_report() { # 统一的 SSH 管理通道说明（交付摘要 / --stat
 #   两族都受限时 apply_nat_adaptation 会清空 HOP_RANGE，此时本函数也直接返回空。
 hop_range_for_ip() { # <ip>
     local ip="${1:-}"
+    protocol_enabled hy2 || return 0
     [[ -n ${HOP_RANGE:-} ]] || return 0
     if [[ ${NAT_ACTIVE:-0} -eq 1 ]]; then
         if [[ $ip == *:* ]]; then
@@ -1402,6 +1444,7 @@ validate_port_uniqueness() {
     protocol_enabled hy2    && _items+=("udp:${HY2_PORT}:hy2")
     protocol_enabled anytls && _items+=("tcp:${ANYTLS_PORT}:anytls")
     protocol_enabled ss     && _items+=("tcp:${SS_PORT}:ss")
+    protocol_enabled ss     && _items+=("udp:${SS_PORT}:ss")
     protocol_enabled tuic   && _items+=("udp:${TUIC_PORT}:tuic")
     _items+=("tcp:${SSH_PORT}:ssh")
     [[ ${MOD_ON[7]:-0} -eq 1 ]] && _items+=("tcp:${FALLBACK_PORT}:fallback")
@@ -1418,6 +1461,7 @@ validate_port_uniqueness() {
 
 # 渲染配置/下发规则前统一复查一遍（防状态文件被手工改坏）
 validate_settings() {
+    validate_protocols
     die_if_no_proxy_family
     need_port "--ssh-port"      "$SSH_PORT"
     need_port "--vless-port"    "$VLESS_PORT"
@@ -1427,6 +1471,11 @@ validate_settings() {
     need_port "--tuic-port"     "$TUIC_PORT"
     need_port "--fallback-port" "$FALLBACK_PORT"
     need_hop_range
+    # 未启用 hy2 时端口跳跃没有 DNAT 目标：保留它会让防火墙放行整段 UDP 并 DNAT 到空端口
+    if [[ -n ${HOP_RANGE:-} ]] && ! protocol_enabled hy2; then
+        warn "未启用 hy2 协议：端口跳跃范围 ${HOP_RANGE} 不会生效，已清空（HOP_RANGE）"
+        HOP_RANGE=""
+    fi
     # state.env 里的 NAT 参数同样要校验，不能只在 CLI 解析时查。
     # CLI 侧会归一化（去空格+小写），state.env 手工写入的 " vless, hy2 " 也要归一，
     # 否则 ssh-only 判定（== 比较）失配，该族被误判成「跑代理」。
@@ -1436,6 +1485,20 @@ validate_settings() {
     [[ -z $NAT_V6_PORTS ]] || need_nat_ports "$NAT_V6_PORTS"
     need_nat_v4_services "$NAT_V4_SERVICES"
     need_nat_v6_services "$NAT_V6_SERVICES"
+    # NAT services 白名单与当前启用协议必须有交集：否则该族一个节点都不会生成，
+    # 却会先跑完模块 1/2/3/6/7、改了系统才在模块 8 渲染时 die。
+    local _sf _sspec _sk _sov
+    local -a _slist
+    for _sf in v4 v6; do
+        if [[ $_sf == v4 ]]; then _sspec="$NAT_V4_SERVICES"; else _sspec="$NAT_V6_SERVICES"; fi
+        [[ -n $_sspec && $_sspec != ssh-only ]] || continue
+        _sov=0
+        IFS=',' read -r -a _slist <<< "$_sspec"
+        for _sk in "${_slist[@]}"; do
+            [[ -n $_sk ]] && protocol_enabled "$_sk" && { _sov=1; break; }
+        done
+        (( _sov == 1 )) || die "--nat-${_sf}-services=${_sspec} 不包含任何已启用协议（PROTOCOLS=${PROTOCOLS}）：该族不会生成任何代理节点；请改 services 或 --protocols"
+    done
     parse_nat_map "$NAT_MAP"
     parse_nat_map6 "$NAT_V6_MAP"
     need_duration "--hop-interval"        "$HOP_INTERVAL"
@@ -1462,6 +1525,10 @@ validate_settings() {
         || die "reality 握手端口非法：$REALITY_DEST_PORT"
     [[ -z ${UUID:-} ]] || is_uuid "$UUID" \
         || die "--uuid 非法：需为标准 UUID，如 11111111-2222-4333-8444-555555555555（收到: $UUID）"
+    [[ -z ${BIND_ADDR_V4:-} ]] || is_ipv4_addr "$BIND_ADDR_V4" \
+        || die "BIND_ADDR_V4 非法（应为 IPv4 地址，收到: ${BIND_ADDR_V4}）；请检查 --bind-addr-v4 或 state.env"
+    [[ -z ${BIND_ADDR_V6:-} ]] || is_ipv6_addr "$BIND_ADDR_V6" \
+        || die "BIND_ADDR_V6 非法（应为 IPv6 地址，收到: ${BIND_ADDR_V6}）；请检查 --bind-addr-v6 或 state.env"
     [[ -z ${SHAPER_RATE:-} ]] || is_rate "$SHAPER_RATE" \
         || die "--shaper-rate 非法：应为 Mbps 数字，如 1000（收到: $SHAPER_RATE）"
     # --acme-ca 会原样作为 `acme.sh --server` 的取值。拼错时错误要等到 DNS 记录生效、
@@ -1478,10 +1545,12 @@ validate_settings() {
         || die "SB_UP_MBPS 非法（${STATE_FILE}）：应为正整数（Mbps）（收到: $SB_UP_MBPS）"
     [[ -z ${SB_DOWN_MBPS:-} ]] || [[ ${SB_DOWN_MBPS} =~ ^[1-9][0-9]*$ ]] \
         || die "SB_DOWN_MBPS 非法（${STATE_FILE}）：应为正整数（Mbps）（收到: $SB_DOWN_MBPS）"
-    # 跳跃范围覆盖 hy2 端口时，DNAT 会把落在监听端口上的包再次改写成同一端口，语义混乱
+    # 跳跃范围覆盖任何启用的 UDP 监听端口时，DNAT 会把本该发给该服务的包改写到 HY2_PORT
     if [[ -n $HOP_RANGE ]]; then
         local a="${HOP_RANGE%%:*}" b="${HOP_RANGE##*:}"
-        (( HY2_PORT >= a && HY2_PORT <= b )) && warn "hy2 端口 ${HY2_PORT} 落在跳跃范围 ${HOP_RANGE} 内，建议把监听端口移出该区间"
+        protocol_enabled hy2  && (( HY2_PORT  >= a && HY2_PORT  <= b )) && warn "hy2 端口 ${HY2_PORT} 落在跳跃范围 ${HOP_RANGE} 内，建议把监听端口移出该区间"
+        protocol_enabled tuic && (( TUIC_PORT >= a && TUIC_PORT <= b )) && warn "tuic 端口 ${TUIC_PORT} 落在跳跃范围 ${HOP_RANGE} 内，DNAT 会劫持 tuic 的 UDP 包；请把 tuic 端口移出该区间"
+        protocol_enabled ss   && (( SS_PORT   >= a && SS_PORT   <= b )) && warn "ss 的 UDP 端口 ${SS_PORT} 落在跳跃范围 ${HOP_RANGE} 内，DNAT 会劫持 ss 的 UDP 包；请把 ss 端口移出该区间"
     fi
     validate_port_uniqueness
     return 0
@@ -1658,7 +1727,16 @@ parse_cli_args() {
             --check-ports) PORT_CHECK=1; shift;;
             --no-check-ports) PORT_CHECK=0; shift;;
             --ignore-port-conflict) ALLOW_PORT_CONFLICT=1; shift;;
-            --tcpfit-apply) TCPFIT_APPLY=on; shift;;
+            --tcpfit-apply)
+                # 兼容无值写法（=on）与带值写法：auto/on/off/oneclick/force
+                case "${2:-}" in
+                    auto) TCPFIT_APPLY=auto; shift 2;;
+                    on) TCPFIT_APPLY=on; shift 2;;
+                    off) TCPFIT_APPLY=off; shift 2;;
+                    oneclick) TCPFIT_APPLY=oneclick; shift 2;;
+                    force) TCPFIT_APPLY=on; TCPFIT_FORCE=1; shift 2;;
+                    *) TCPFIT_APPLY=on; shift;;
+                esac;;
             --no-tcpfit-apply) TCPFIT_APPLY=off; shift;;
             --tcpfit-force) TCPFIT_APPLY=on; TCPFIT_FORCE=1; shift;;
             --tcpfit-oneclick) TCPFIT_APPLY=oneclick; shift;;
@@ -1693,9 +1771,6 @@ parse_cli_args() {
     # --rotate-secrets 的语义是「必须走到模块 6 才有凭据可换」。如果同一命令行里
     # --modules 把它盖掉（例如 --rotate-secrets --modules 1），就会出现
     # 「提示正在轮换、实际一个凭据都没动，还报告成功」的假成功，这里统一拉回。
-    # --rotate-secrets 的语义是「必须走到模块 6 才有凭据可换」。如果同一命令行里
-    # --modules 把它盖掉（例如 --rotate-secrets --modules 1），就会出现
-    # 「提示正在轮换、实际一个凭据都没动，还报告成功」的假成功，这里统一拉回。
     if [[ ${ROTATE_SECRETS:-0} -eq 1 ]]; then
         if [[ ${UNINSTALL:-0} -eq 1 ]]; then
             # 卸载优先：卸载流程不碰凭据，绝不能因 keep 冲突 die 掉一次合法卸载
@@ -1709,6 +1784,9 @@ parse_cli_args() {
             if [[ -n ${MODULES_ARG:-} && ${MODULES_ARG// /} != "6,8,9" ]]; then
                 warn "--rotate-secrets 只跑模块 6/8/9，本次 --modules ${MODULES_ARG} 已被覆盖（轮换必须包含凭据生成与渲染）"
             fi
+            if [[ -n ${CLI_SET[HOP_RANGE]:-} ]]; then
+                warn "--rotate-secrets 只跑模块 6/8/9（不含模块 3）：本次的端口跳跃参数会写入 state 与客户端交付，但防火墙规则不会同步；请随后单独执行 --modules 3 --new-config（或去掉该参数）"
+            fi
             MODULES_ARG="6,8,9"
             RERUN_MODE=new
         fi
@@ -1719,6 +1797,9 @@ parse_cli_args() {
     # 这里的提示是用户能看到的唯一线索（否则会误以为 state.env 已经被删了）。
 if [[ ${PURGE_STATE:-0} -eq 1 && ${UNINSTALL:-0} -ne 1 ]]; then
     warn "--purge-state 只与 --uninstall 搭配生效；本次没有 --uninstall，该参数被忽略（state.env 未删除）"
+fi
+if [[ ${PRESERVE_SECRETS:-0} -eq 1 && ${RERUN_MODE:-} != new && ${RERUN_MODE_CLI:-} != new ]]; then
+    warn "--preserve-secrets 通常与 --new-config 搭配使用；本次未显式选择「生成新配置」，该参数可能不会生效"
 fi
 }
 
@@ -1745,7 +1826,9 @@ STATE_KEYS=(SSH_PORT TZ_NAME VLESS_PORT HY2_PORT ANYTLS_PORT SS_PORT TUIC_PORT F
 # 「沿用旧配置」时模块 6 整段跳过，这套值一个都不会动。
 # 注意：回落站的 acme.sh 证书（${SB_DIR}/cert/）不属于节点凭据，仍按模块 7 的
 # 复用逻辑处理，否则每次重跑都会重新要求 CF Token。
-CRED_KEYS=(UUID SHORT_ID HY2_PW OBFS_PW REALITY_PRIV REALITY_PUB CERT_HASH CERT_SHA256)
+# 新协议凭据同样必须列入：否则「生成新配置」(force) / --rotate-secrets 不会轮换它们，
+# 旧客户端仍能用旧 AnyTLS/SS/TUIC 密码连上，与「整套凭据全新、旧配置作废」的承诺相反。
+CRED_KEYS=(UUID SHORT_ID HY2_PW OBFS_PW ANYTLS_PW SS_PW TUIC_UUID TUIC_PW REALITY_PRIV REALITY_PUB CERT_HASH CERT_SHA256)
 CRED_ROTATED=0
 # 状态/配置分叉标记：模块 6 把轮换后的新凭据写入 state.env、而磁盘上仍有旧
 # config.json 时置 1 —— 此后模块 7/8 失败出口据此提醒用户必须重选「生成新配置」，
@@ -1770,8 +1853,8 @@ regen_credentials() { # [force] force=1 时连命令行显式指定的值也清�
 }
 
 # --rotate-secrets 的定向轮换（纯函数，自检可直接断言）：
-# 只清 UUID / SHORT_ID / HY2_PW / OBFS_PW 四项 —— 现有客户端全部作废，
-# 但 Reality 密钥对与自签证书保持不变（客户端只需重新导入账号密码类凭据）。
+# 清空所有协议的会话类凭据（UUID / SHORT_ID / HY2_PW / OBFS_PW / ANYTLS_PW / SS_PW / TUIC_*）
+# —— 现有客户端全部作废；但 Reality 密钥对与自签证书保持不变（客户端只需重新导入账号密码类凭据）。
 # 轮换结果与 regen_credentials 同约定：CRED_ROTATED=1 表示至少清空了一个非空凭据。
 rotate_session_credentials() {
     local k
@@ -1963,7 +2046,7 @@ restore_server_params_for_keep() {
     # 节点静默不可达（Reality 的 fallback-port 甚至会直接打断回落握手）。
     for k in DOMAIN VLESS_PORT HY2_PORT FALLBACK_PORT REALITY_SNI REALITY_DEST REALITY_DEST_PORT \
              TCP_KEEP_ALIVE TCP_KEEP_ALIVE_INTERVAL HOP_INTERVAL HOP_INTERVAL_MAX HOP_RANGE \
-             BIND_ALL; do
+             BIND_ALL PROTOCOLS ANYTLS_PORT SS_PORT TUIC_PORT; do
         [[ -n ${CLI_SET[$k]:-} ]] || continue
         v=""; _found=0
         while IFS= read -r line; do
@@ -2113,7 +2196,9 @@ choose_rerun_mode() {
     if [[ -n $RERUN_MODE ]]; then
         if [[ $RERUN_MODE == new ]]; then
             if [[ ${ROTATE_SECRETS:-0} -eq 1 ]]; then
-                info "本次重跑方式：快速换钥匙 —— 仅轮换 UUID / short_id / hy2 密码 / obfs 密码（Reality 密钥与自签证书不变）"
+                info "本次重跑方式：快速换钥匙 —— 仅轮换各协议会话凭据（UUID / short_id / hy2 / obfs / AnyTLS / SS2022 / TUIC；Reality 密钥与自签证书不变）"
+            elif [[ ${PRESERVE_SECRETS:-0} -eq 1 ]]; then
+                info "本次重跑方式：保留现有凭据（--preserve-secrets）—— 只补充缺失/新增协议的凭据，自签证书不变，config.json 与交付文件更新"
             else
                 info "本次重跑方式：生成新配置 —— 全套密码/密钥重新生成，config.json 与交付文件将更新"
             fi
@@ -2155,7 +2240,11 @@ choose_rerun_mode() {
         esac
     done
     if [[ $RERUN_MODE == new ]]; then
-        info "已选择「生成新配置」：本次将重新生成全套凭据并更新 config.json"
+        if [[ ${PRESERVE_SECRETS:-0} -eq 1 ]]; then
+            info "已选择「生成新配置」（--preserve-secrets）：保留现有凭据，仅补充缺失项并更新 config.json"
+        else
+            info "已选择「生成新配置」：本次将重新生成全套凭据并更新 config.json"
+        fi
     else
         info "已选择「沿用旧配置」：本次不覆盖 config.json，也不改动任何密码/密钥/证书"
     fi
@@ -2182,11 +2271,15 @@ report_rerun() {
         printf '  已下发客户端继续可用；想换一套全新凭据请显式加 --new-config\n'
     elif [[ ${MOD_ON[5]:-0} -eq 1 ]]; then
         if [[ ${ROTATE_SECRETS:-0} -eq 1 ]]; then
-            printf '  凭据      : 本次轮换 UUID / short_id / hy2 密码 / obfs 密码（Reality 密钥与自签证书保持不变，pinSHA256 无需更新）\n'
+            printf '  凭据      : 本次轮换各协议会话凭据（UUID / short_id / hy2 / obfs / AnyTLS / SS2022 / TUIC；Reality 密钥与自签证书保持不变，pinSHA256 无需更新）\n'
+            printf '  ! 重要    : 旧客户端配置与分享链接全部失效，请重新导入 /root/vps-init.info 与 client-outbounds.json\n'
+        elif [[ ${PRESERVE_SECRETS:-0} -eq 1 ]]; then
+            printf '  凭据      : 保留现有全部凭据与自签证书（--preserve-secrets），仅为缺失/新增协议补充凭据；已有客户端无需重新导入\n'
+            printf '  ! 提示    : config.json 与交付文件会更新，新增协议节点需导入 /root/vps-init.info 与 client-outbounds.json\n'
         else
             printf '  凭据      : 本次重新生成 UUID / Reality 密钥 / short_id / 各密码 / 自签证书（不复用上次结果）\n'
+            printf '  ! 重要    : 旧客户端配置与分享链接全部失效，请重新导入 /root/vps-init.info 与 client-outbounds.json\n'
         fi
-        printf '  ! 重要    : 旧客户端配置与分享链接全部失效，请重新导入 /root/vps-init.info 与 client-outbounds.json\n'
     else
         printf '  凭据      : 本次不含模块 6，沿用现有凭据（UUID %s…）；要换凭据请加 --modules 6\n' "${UUID:0:8}"
     fi
@@ -2198,8 +2291,11 @@ report_rerun() {
             "${REALITY_DEST_PORT:-$REALITY_PUBLIC_PORT_DEFAULT}"
     fi
     local _pdesc="SSH ${SSH_PORT}"
-    protocol_enabled vless && _pdesc+=" / vless ${VLESS_PORT}"
-    protocol_enabled hy2 && _pdesc+=" / hy2 ${HY2_PORT}"
+    protocol_enabled vless  && _pdesc+=" / vless ${VLESS_PORT}"
+    protocol_enabled hy2    && _pdesc+=" / hy2 ${HY2_PORT}"
+    protocol_enabled anytls && _pdesc+=" / anytls ${ANYTLS_PORT}"
+    protocol_enabled ss     && _pdesc+=" / ss ${SS_PORT}"
+    protocol_enabled tuic   && _pdesc+=" / tuic ${TUIC_PORT}"
     printf '  端口      : %s\n' "$_pdesc"
     if [[ ${RERUN_MODE:-} == keep ]]; then
         printf '  sing-box  : %s、vps-init.info、client-outbounds.json 本次不改写\n' "$SB_CONF"
@@ -2718,29 +2814,34 @@ m_firewall() {
         # 与 DNAT 不会自动消失（ipt_head 的 -C 按完整参数匹配，换参数只会追加新规则），
         # 残留规则会继续把 UDP 段转发到已无人监听的端口 —— 必须在追加新规则前删掉。
         local _hop_keep=0 _hop_line _hop_r _hop_d _hop_cleaned=""
-        [[ -n ${HOP_RANGE:-} && $hop_fw -eq 1 && $proxy_ok -eq 1 ]] && _hop_keep=1
+        [[ -n ${HOP_RANGE:-} && $hop_fw -eq 1 && $proxy_ok -eq 1 ]] && protocol_enabled hy2 && _hop_keep=1
         while IFS= read -r _hop_line; do
-            [[ $_hop_line == *'--dport '*'-j ACCEPT' ]] || continue
+            [[ $_hop_line == *'-p udp '* && $_hop_line == *'--dport '*'-j ACCEPT' ]] || continue
             _hop_r="${_hop_line#*--dport }"; _hop_r="${_hop_r%% -j*}"
             [[ $_hop_r == *:* ]] || continue
             if [[ $_hop_keep -eq 1 && $_hop_r == "$HOP_RANGE" ]]; then continue; fi
-            ipt_un "$fw" INPUT -p udp --dport "$_hop_r" -j ACCEPT
-            _hop_cleaned+=" INPUT/${_hop_r}"
-        done < <("$fw" -S INPUT 2>/dev/null | grep -E -- '--dport [0-9]+:[0-9]+ .*-j ACCEPT' || true)
+            if "$fw" -C INPUT -p udp --dport "$_hop_r" -j ACCEPT 2>/dev/null; then
+                ipt_un "$fw" INPUT -p udp --dport "$_hop_r" -j ACCEPT
+                _hop_cleaned+=" INPUT/${_hop_r}"
+            fi
+        done < <("$fw" -S INPUT 2>/dev/null | grep -E -- '-p udp .*--dport [0-9]+:[0-9]+ .*-j ACCEPT' || true)
         while IFS= read -r _hop_line; do
-            [[ $_hop_line == *'--dport '*'-j DNAT'* ]] || continue
+            [[ $_hop_line == *'-p udp '* && $_hop_line == *'--dport '*'-j DNAT'* ]] || continue
+            [[ $_hop_line == *'--to-destination :'* ]] || continue
             _hop_r="${_hop_line#*--dport }"; _hop_r="${_hop_r%% *}"
             _hop_d="${_hop_line#*--to-destination :}"; _hop_d="${_hop_d%% *}"
             [[ $_hop_r == *:* && -n $_hop_d ]] || continue
             if [[ $_hop_keep -eq 1 && $_hop_r == "$HOP_RANGE" && $_hop_d == "$HY2_PORT" ]]; then continue; fi
-            ipt_un "$fw" -t nat PREROUTING -p udp --dport "$_hop_r" -j DNAT --to-destination ":$_hop_d"
-            _hop_cleaned+=" DNAT/${_hop_r}→:${_hop_d}"
-        done < <("$fw" -t nat -S PREROUTING 2>/dev/null | grep -E -- '--dport [0-9]+:[0-9]+ .*-j DNAT' || true)
+            if "$fw" -t nat -C PREROUTING -p udp --dport "$_hop_r" -j DNAT --to-destination ":$_hop_d" 2>/dev/null; then
+                ipt_un "$fw" -t nat PREROUTING -p udp --dport "$_hop_r" -j DNAT --to-destination ":$_hop_d"
+                _hop_cleaned+=" DNAT/${_hop_r}→:${_hop_d}"
+            fi
+        done < <("$fw" -t nat -S PREROUTING 2>/dev/null | grep -E -- '-p udp .*--dport [0-9]+:[0-9]+ .*-j DNAT' || true)
         # 删除必须留痕：同形规则也可能是用户自建的转发（比如手动给某个 UDP 段做过 DNAT），
         # 静默删掉会让用户排查无门 —— 告警里给出确切规则，可手动恢复。
         [[ -z $_hop_cleaned ]] || warn "${fw} 清扫了非当前配置的整段 UDP 跳跃规则:${_hop_cleaned}（若是自行添加的规则，请手动恢复；当前生效范围见交付摘要）"
         # HOP_RANGE 为空（--no-hop）时必须跳过，否则会拼出 "-p udp --dport -j ACCEPT" 的非法规则
-        if [[ -n $HOP_RANGE && $hop_fw -eq 1 && $proxy_ok -eq 1 ]]; then
+        if [[ -n $HOP_RANGE && $hop_fw -eq 1 && $proxy_ok -eq 1 ]] && protocol_enabled hy2; then
             ipt_head "$fw" INPUT -p udp --dport "$HOP_RANGE" -j ACCEPT
         fi
         if [[ $fw == "iptables" ]]; then
@@ -2751,7 +2852,7 @@ m_firewall() {
         fi
         # Hysteria2 端口跳跃：UDP 段重定向到监听端口
         # --to-destination 只改端口、保留原始目的 IP，因此多 IP + 按 IP 监听的入站同样适用
-        if [[ -n $HOP_RANGE && $hop_fw -eq 1 && $proxy_ok -eq 1 ]]; then
+        if [[ -n $HOP_RANGE && $hop_fw -eq 1 && $proxy_ok -eq 1 ]] && protocol_enabled hy2; then
             # 旧目标端口 / 旧范围的 DNAT 已在上方统一清扫（换端口重跑时旧规则
             # 若残留会在 PREROUTING 首条命中，把整段 UDP 转到无人监听的端口）。
             ipt_add_nat "$fw" PREROUTING -p udp --dport "$HOP_RANGE" -j DNAT --to-destination ":${HY2_PORT}" \
@@ -2871,7 +2972,7 @@ EOF
 TCPFIT_BIN="/usr/local/bin/tcpfit"
 TCPFIT_MAIN_URL="https://raw.githubusercontent.com/Kylin010/tcpfit/main/tcpfit.sh"
 m_tcp() {
-    info "==> [5] TCP 调优（安装 tcpfit，调优由你手动执行）"
+    info "==> [5] TCP 调优（安装 tcpfit；默认自动调优，--no-tcpfit-apply 仅安装）"
 
     local src="$CACHE_DIR/tcpfit.sh"
     if ! fetch_file "$src" "$TCPFIT_MAIN_URL"; then
@@ -2976,6 +3077,7 @@ m_tcp() {
 # 保活：Restart=always + 2 分钟看门狗。低内存/NAT 机型默认开启，可用 --keepalive off 关闭。
 install_keepalive_if_needed() {
     local mode="${KEEPALIVE:-auto}"
+    [[ $mode == 1 ]] && mode=on      # 兼容旧 state 里写入的 1
     if [[ $mode == auto ]]; then
         if keepalive_recommended; then
             mode=on; info "检测到低内存/NAT 机型，自动开启 sing-box 保活"
@@ -3009,7 +3111,7 @@ install_keepalive_if_needed() {
     fi
     if ! decide_done keepalive "sing-box 保活"; then
         ok "sing-box 保活已存在，跳过（强制重跑加 --rerun-done）"
-        KEEPALIVE=1; return 0
+        KEEPALIVE=on; save_state; return 0
     fi
     mkdir -p /etc/systemd/system/sing-box.service.d
     cat > /etc/systemd/system/sing-box.service.d/20-keepalive.conf <<'EOF'
@@ -3038,7 +3140,7 @@ EOF
     systemctl daemon-reload
     systemctl enable --now vps-init-keepalive.timer >/dev/null 2>&1 || warn "保活看门狗定时器启动失败"
     systemctl enable sing-box >/dev/null 2>&1 || true
-    KEEPALIVE=1; save_state
+    KEEPALIVE=on; save_state
     ok "sing-box 保活已开启（Restart=always + 2 分钟看门狗）"
 }
 
@@ -3116,9 +3218,9 @@ tui_domain() {
     local v4 v6
     v4="$("$b" --title "客户端域名" --inputbox "v4 节点使用的域名（留空=用服务器 IP）" 10 74 "${CLIENT_DOMAIN_V4:-}" 3>&1 1>&2 2>&3)" || return 0
     v6="$("$b" --title "客户端域名" --inputbox "v6 节点使用的域名（留空=用服务器 IP）" 10 74 "${CLIENT_DOMAIN_V6:-}" 3>&1 1>&2 2>&3)" || return 0
-    [[ -z $v4 ]] || is_hostname "$v4" || { tui_msg "v4 域名格式不合法：$v4"; return 0; }
-    [[ -z $v6 ]] || is_hostname "$v6" || { tui_msg "v6 域名格式不合法：$v6"; return 0; }
-    CLIENT_DOMAIN_V4="$v4"; CLIENT_DOMAIN_V6="$v6"
+    [[ -z $v4 ]] || { is_hostname "$v4" && looks_like_domain "$v4"; } || { tui_msg "v4 域名格式不合法（需含点号的完整域名）：$v4"; return 0; }
+    [[ -z $v6 ]] || { is_hostname "$v6" && looks_like_domain "$v6"; } || { tui_msg "v6 域名格式不合法（需含点号的完整域名）：$v6"; return 0; }
+    CLIENT_DOMAIN_V4="$v4"; CLIENT_DOMAIN_V6="$v6"; CLIENT_DOMAIN_FORCE_IP=0
     save_state
     tui_msg "已保存：
 v4: ${v4:-（用 IP）}
@@ -3128,12 +3230,12 @@ v6: ${v6:-（用 IP）}
 }
 
 tui_doctor() {
-    local o; o="$(bash "$(tui_self)" --doctor 2>&1 | tail -60)"
+    local o; o="$(bash "$(tui_self)" --doctor 2>&1 | tail -60 || true)"
     tui_msg "${o:-doctor 无输出}"
 }
 
 tui_logs() {
-    local o; o="$(journalctl -u sing-box -n 40 --no-pager 2>&1 | tail -40)"
+    local o; o="$(journalctl -u sing-box -n 40 --no-pager 2>&1 | tail -40 || true)"
     tui_msg "${o:-无 sing-box 日志（可能未安装）}"
 }
 
@@ -3192,6 +3294,8 @@ tui_hop() {
     fi
     # 未启用 hy2 时开启跳跃没有 DNAT 目标：先提示，避免用户以为开了就生效
     protocol_enabled hy2 || state+="｜注意：当前未启用 hy2 协议，开启跳跃不会生效"
+    [[ ${NAT_ACTIVE:-0} -eq 1 && ${NAT_V4_OPEN:-0} -eq 0 && ${NAT_V6_OPEN:-0} -eq 0 ]] \
+        && state+="｜注意：v4/v6 端口均受限，整段 UDP 不会转发，无法开启跳跃"
     local b; b="$(tui_bin)" || return 1
     local c; c="$("$b" --title "端口跳跃（Hysteria2）" --menu "当前：${state}" 18 82 4 \
         1 "开启（默认范围 30000:50000，并同步防火墙/配置/交付）" \
@@ -3199,10 +3303,22 @@ tui_hop() {
         3 "关闭（清理跳跃放行与 DNAT，并同步配置/交付）" \
         0 "返回" 3>&1 1>&2 2>&3)" || return 0
     case "$c" in
-        1) _tui_apply_hop --hop-range 30000:50000;;
-        2) local r; r="$("$b" --title "端口跳跃范围" --inputbox "格式 A:B（1<=A<B<=65535）" 10 60 "30000:50000" 3>&1 1>&2 2>&3)" || return 0
-           [[ -n $r ]] || return 0
-           _tui_apply_hop --hop-range "$r";;
+        1|2)
+            if ! protocol_enabled hy2; then
+                tui_msg "当前未启用 hy2 协议：请先在「协议管理」启用 Hysteria2，再开启端口跳跃"
+                return 0
+            fi
+            if [[ ${NAT_ACTIVE:-0} -eq 1 && ${NAT_V4_OPEN:-0} -eq 0 && ${NAT_V6_OPEN:-0} -eq 0 ]]; then
+                tui_msg "v4 / v6 端口均受限：整段 UDP 不会由宿主转发，开启跳跃不会生效；请先在 NAT 端口向导把某族声明为端口全开放"
+                return 0
+            fi
+            if [[ $c == 1 ]]; then
+                _tui_apply_hop --hop-range 30000:50000
+            else
+                local r; r="$("$b" --title "端口跳跃范围" --inputbox "格式 A:B（1<=A<B<=65535）" 10 60 "30000:50000" 3>&1 1>&2 2>&3)" || return 0
+                [[ -n $r ]] || return 0
+                _tui_apply_hop --hop-range "$r"
+            fi;;
         3) _tui_apply_hop --no-hop;;
         *) return 0;;
     esac
@@ -3360,7 +3476,13 @@ EOF
     if [[ ${ROTATE_SECRETS:-0} -eq 1 ]]; then
         # --rotate-secrets：定向轮换，Reality 密钥对与自签证书保持不变
         rotate_session_credentials
-        info "--rotate-secrets：只轮换 UUID / short_id / hy2 密码 / obfs 密码"
+        info "--rotate-secrets：只轮换各协议会话凭据（UUID / short_id / hy2 / obfs / AnyTLS / SS2022 / TUIC）"
+    elif [[ ${PRESERVE_SECRETS:-0} -eq 1 ]]; then
+        # 保留现有凭据（TUI 增删协议用）：不调用 regen_credentials —— 它会把所有非命令行
+        # 指定的凭据一并清空重生成，导致「保留凭据」名不副实、旧客户端全部失效。
+        # 仅由下方 `[[ -n $X ]] || 生成` 为新增协议的缺失凭据补值。
+        CRED_ROTATED=0
+        info "--preserve-secrets：保留现有全部凭据，仅补充缺失项（新增协议会生成新凭据）"
     else
         regen_credentials "$force"
     fi
@@ -3382,7 +3504,7 @@ EOF
     [[ -n $REALITY_PRIV && -n $REALITY_PUB ]] || die "Reality 密钥对生成失败"
     if [[ $old_rotated -eq 1 ]]; then
         if [[ ${ROTATE_SECRETS:-0} -eq 1 ]]; then
-            warn "凭据已定向轮换：UUID / short_id / hy2 密码 / obfs 密码均为新值，旧客户端配置与分享链接全部作废"
+            warn "凭据已定向轮换：各协议会话凭据（UUID / short_id / hy2 / obfs / AnyTLS / SS2022 / TUIC）均为新值，旧客户端配置与分享链接全部作废"
             warn "Reality 密钥对与自签证书保持不变；服务端配置与客户端交付由模块 8/9 重写"
         else
             warn "节点凭据已轮换：UUID / Reality 密钥 / short_id / 各密码均为新值，旧客户端配置与分享链接全部作废"
@@ -3396,16 +3518,18 @@ EOF
                 warn "请再执行 --modules 9 --new-config 刷新交付文件（只重渲染，不会轮换凭据）"
             fi
         fi
-        ok "UUID / short_id / hy2 密码 已重新生成"
+        ok "各协议凭据已重新生成（UUID / short_id / 各协议密码 / Reality 密钥）"
     else
-        ok "UUID / short_id / Reality 密钥 / hy2 密码 已生成"
+        ok "UUID / short_id / Reality 密钥 / 各协议密码 已生成（或按现状保留）"
     fi
 
     # Hysteria2 自签证书与私钥同样属于节点凭据，重跑一并轮换；
     # CERT_HASH 会跟着变，客户端的 pinSHA256 / insecure 设置需重新导入。
     # --rotate-secrets 明确保留证书（CERT_HASH 不变，客户端 pinSHA256 无需更新）。
-    if [[ ${ROTATE_SECRETS:-0} -eq 1 && -s ${SB_DIR}/cert.crt && -s ${SB_DIR}/private.key ]]; then
-        ok "自签证书保持不变（--rotate-secrets）：pinSHA256 仍为 ${CERT_SHA256:-（状态文件原值）}"
+    if [[ ( ${ROTATE_SECRETS:-0} -eq 1 || ${PRESERVE_SECRETS:-0} -eq 1 ) && -s ${SB_DIR}/cert.crt && -s ${SB_DIR}/private.key ]]; then
+        local _kept_by="--rotate-secrets"
+        [[ ${PRESERVE_SECRETS:-0} -eq 1 ]] && _kept_by="--preserve-secrets"
+        ok "自签证书保持不变（${_kept_by}）：pinSHA256 仍为 ${CERT_SHA256:-（状态文件原值）}"
     else
     # 原子化生成：先写 .new，校验私钥与证书配对后再替换。
     # 否则「私钥写成功、证书签发失败」会留下新私钥 + 旧证书：-s 校验照样通过，
@@ -4178,7 +4302,6 @@ local_bind_addr() { # <4|6> [候选私网地址...]
         else
             [[ $a == *:* ]] && continue
         fi
-        [[ -n ${BIND_ADDR_V4:-}${BIND_ADDR_V6:-} ]] || true
         printf '%s' "$a"; return 0
     done
     return 0
@@ -4313,7 +4436,7 @@ nat_port_report() { # 分族端口清单（stdout，供交付摘要 / --status�
             open="${NAT_V6_OPEN:-0}"; spec="${NAT_V6_PORTS:-}"; svc="${NAT_V6_SERVICES:-}"
         fi
         if [[ $open -eq 1 ]]; then
-            printf '    %s：端口全开放 → 按原配置（服务端内部端口%s）\n' "$fam" "$([[ -n ${HOP_RANGE:-} ]] && echo ' + 端口跳跃（已开启）' || echo '，端口跳跃未启用')"
+            printf '    %s：端口全开放 → 按原配置（服务端内部端口%s）\n' "$fam" "$([[ -n ${HOP_RANGE:-} ]] && protocol_enabled hy2 && echo ' + 端口跳跃（已开启）' || echo '，端口跳跃未启用')"
             continue
         fi
         # 该族不开启端口转发映射：只列 SSH。继续列各代理端口会让人误以为
@@ -4334,7 +4457,7 @@ nat_port_report() { # 分族端口清单（stdout，供交付摘要 / --status�
             case "$k" in
                 vless)    internal="$VLESS_PORT";    proto="TCP" ;;
                 anytls)   internal="$ANYTLS_PORT";   proto="TCP" ;;
-                ss)       internal="$SS_PORT";       proto="TCP" ;;
+                ss)       internal="$SS_PORT";       proto="TCP+UDP" ;;
                 tuic)     internal="$TUIC_PORT";     proto="UDP" ;;
                 hy2)      internal="$HY2_PORT";      proto="UDP" ;;
                 fallback) internal="$FALLBACK_PORT"; proto="TCP" ;;
@@ -4355,6 +4478,16 @@ nat_port_report() { # 分族端口清单（stdout，供交付摘要 / --status�
     return 0
 }
 apply_nat_adaptation() {
+    # 这些值在本函数内先于 validate_settings 被算术使用（[[ ... -eq 1 ]]），
+    # 手工改坏的 state（如 08 / abc）必须先给出明确报错而不是 bash 算术噪声。
+    local _nbk _nbv
+    for _nbk in NAT_V4_OPEN NAT_V6_OPEN MANAGE_ONLY; do
+        _nbv="${!_nbk:-0}"
+        [[ $_nbv == 0 || $_nbv == 1 ]] \
+            || die "${_nbk} 只能是 0 / 1（收到: ${_nbv}）；请修正 ${STATE_FILE} 后重跑"
+    done
+    [[ -z ${NAT_PORTS:-} ]]    || need_nat_ports "$NAT_PORTS"
+    [[ -z ${NAT_V6_PORTS:-} ]] || need_nat_ports "$NAT_V6_PORTS"
     # 「只做管理」：不生成任何代理节点、不下发任何代理端口的防火墙规则，
     # 但 NAT 机的 SSH 端口仍必须保住（改成没映射的端口会永久锁死登录）。
     if [[ ${MANAGE_ONLY:-0} -eq 1 ]]; then
@@ -4396,7 +4529,8 @@ apply_nat_adaptation() {
             warn "v4 / v6 端口均受限，已自动关闭端口跳跃（整段 UDP 需要宿主转发，受限族不会转发）"
             warn "若服务商确实转发了整段 UDP 端口，请显式传 --hop-range A:B 保留"
         elif [[ -n $HOP_RANGE ]]; then
-            warn "已显式指定 --hop-range ${HOP_RANGE}：但 v4/v6 都是受限族，脚本不会给受限族下发 DNAT / server_ports 跳跃段（${HOP_RANGE} 实际不生效）"
+            warn "已显式指定 --hop-range ${HOP_RANGE}：但 v4/v6 都是受限族，脚本不会给受限族下发 DNAT / server_ports 跳跃段（${HOP_RANGE} 实际不生效，已清空 HOP_RANGE）"
+            HOP_RANGE=""
             [[ -n ${NAT_EXT[hy2]:-} || -n ${NAT_EXT6[hy2]:-} ]] \
                 && warn "受限族仍按 --nat-map / --nat-v6-map 的 hy2 外部端口工作；确实转发了整段 UDP 的话，请把对应族声明为端口全开放（--nat-v4-open / --nat-v6-open）再保留跳跃"
         fi
@@ -4465,7 +4599,7 @@ apply_nat_adaptation() {
         elif [[ $spec != *:* && -z $svc ]]; then
             local -a _ps=(); IFS=',' read -r -a _ps <<< "$spec"
             if (( ${#_ps[@]} < 4 )); then
-                warn "${fam} 固定端口只有 ${#_ps[@]} 个：默认仍会为该族生成 vless + hy2 两个节点（另需 fallback / SSH）"
+                warn "${fam} 固定端口只有 ${#_ps[@]} 个：按当前 --protocols 会为该族已启用的每个协议各占一个外部端口（另需 fallback / SSH）"
                 warn "端口不够时用 --nat-${fam}-services vless / hy2 / anytls / ss / tuic 只保留一个协议的节点"
             fi
         fi
@@ -4496,31 +4630,55 @@ nat_join_port_specs() { # <spec...>
 # 交互式功能向导：协议 / tcpfit / 保活 / 端口预检。
 # 只在「真实终端 + 未 --yes + 未 --modules」时进入，且先问一句总开关，避免打断默认一路回车。
 interactive_feature_wizard() {
-    [[ -z ${ASSUME_YES:-} && -z ${MODULES_ARG:-} ]] || return 0
+    [[ -z ${ASSUME_YES:-} && -z ${MODULES_ARG:-} && -z ${ONLY_FEATURES:-} ]] || return 0
     stdin_is_tty || return 0
     ask_yn "是否自定义协议 / 调优 / 保活设置？" n || return 0
     hr
-    # 1) 协议
-    local p; p="$(ask "启用协议：1=vless  2=hy2  3=anytls  4=ss  5=tuic（逗号分隔）" "1,2")"
-    local _p="" _t
+    # 1) 协议：默认值取当前已保存/已指定的协议，避免进入向导一路回车把已有协议重置成默认两项
+    local _defp=""
+    protocol_enabled vless  && _defp+="${_defp:+,}1"
+    protocol_enabled hy2    && _defp+="${_defp:+,}2"
+    protocol_enabled anytls && _defp+="${_defp:+,}3"
+    protocol_enabled ss     && _defp+="${_defp:+,}4"
+    protocol_enabled tuic   && _defp+="${_defp:+,}5"
+    [[ -n $_defp ]] || _defp="1,2"
+    local p; p="$(ask "启用协议：1=vless  2=hy2  3=anytls  4=ss  5=tuic（逗号分隔）" "$_defp")"
+    local _p="" _t _x
     for _t in ${p//,/ }; do
         case "$_t" in
-            1|vless) _p+="${_p:+,}vless";;
-            2|hy2)   _p+="${_p:+,}hy2";;
-            3|anytls) _p+="${_p:+,}anytls";;
-            4|ss)     _p+="${_p:+,}ss";;
-            5|tuic)   _p+="${_p:+,}tuic";;
-            *) warn "忽略未知协议选项: $_t";;
+            1|vless) _x=vless;;
+            2|hy2)   _x=hy2;;
+            3|anytls) _x=anytls;;
+            4|ss)     _x=ss;;
+            5|tuic)   _x=tuic;;
+            *) warn "忽略未知协议选项: $_t"; continue;;
         esac
+        [[ ",$_p," == *",${_x},"* ]] && continue   # 去重：重复项写进 state 会让下次校验 die
+        _p+="${_p:+,}${_x}"
     done
-    [[ -n $_p ]] && PROTOCOLS="$_p"
+    if [[ -n $_p ]]; then
+        PROTOCOLS="$_p"
+        validate_protocols
+    else
+        warn "未选择任何有效协议，保持当前协议：${PROTOCOLS}"
+    fi
     # 2) 端口跳跃（默认关闭：整段 UDP 放行与 DNAT 是额外攻击面，按需开启）
     #    未启用 hy2 时直接不问：没有 hy2 入站时开跳跃既无 DNAT 目标，也无意义。
+    local _hop_def="n"
+    [[ -n ${HOP_RANGE:-} ]] && _hop_def="y"
     if ! protocol_enabled hy2; then
         HOP_RANGE=""
-    elif ask_yn "开启 Hysteria2 端口跳跃（整段 UDP 放行 + DNAT；默认关闭）？" n; then
-        local _hr; _hr="$(ask "端口跳跃范围 A:B" "30000:50000")"
-        HOP_RANGE="$_hr"; need_hop_range
+    elif [[ -n ${CLI_SET[HOP_RANGE]:-} ]]; then
+        info "端口跳跃沿用命令行参数：${HOP_RANGE:-未开启}"
+    elif ask_yn "开启 Hysteria2 端口跳跃（整段 UDP 放行 + DNAT；默认关闭）？" "$_hop_def"; then
+        local _hr
+        while true; do
+            _hr="$(ask "端口跳跃范围 A:B" "${HOP_RANGE:-30000:50000}")"
+            HOP_RANGE="$_hr"
+            if ( need_hop_range ) >/dev/null 2>&1; then break; fi
+            warn "端口跳跃范围格式不正确（应为 A:B，1<=A<B<=65535），请重新输入"
+            HOP_RANGE=""
+        done
     else
         HOP_RANGE=""
     fi
@@ -4679,15 +4837,6 @@ interactive_nat_wizard() {
             _items+=("$ans")
         done
         spec="$(nat_join_port_specs "${_items[@]}")"
-        # SSH 外部端口不在清单里 → 脚本会保留现有 SSH 端口不动，但改端口后若服务商
-        # 没转发该端口，用户会永久登录不上。这里必须让用户明确确认，不能默默继续。
-        # 注意：v6 必须查 NAT_EXT6（本族映射表），不能套用 v4 的 NAT_EXT。
-        if [[ $fam == v4 ]]; then _ext_ssh="${NAT_EXT[ssh]:-$SSH_PORT}"; else _ext_ssh="${NAT_EXT6[ssh]:-$SSH_PORT}"; fi
-        if [[ -n $spec ]] && ! nat_ports_contains "$_ext_ssh" "$spec"; then
-            warn "${label} 固定端口清单 [${spec}] 不含 SSH 外部端口 ${_ext_ssh}：若服务商未转发它，改端口后你将无法登录"
-            ask_yn "仍要继续（我确认该端口已转发）？" n \
-                || die "已取消：${label} 端口清单必须包含 SSH 外部端口 ${_ext_ssh}（或把该族设为端口全开放）"
-        fi
         [[ -n $spec ]] || warn "未添加任何 ${label} 端口：后续会按内外同号处理，请自行到面板确认转发"
 
         # ---- 交互式为各服务选择外部端口 ----
@@ -4711,6 +4860,15 @@ interactive_nat_wizard() {
             [[ -n $spec ]] && { nat_ports_contains "$p" "$spec" \
                 || warn "${p} 不在刚添加的 ${label} 端口清单 [${spec}] 内，请到面板确认该端口已转发"; }
         done
+        # SSH 外部端口不在清单里 → 改端口后若服务商没转发它，用户会永久登录不上；
+        # 必须在本次端口映射（map）确定之后校验，用刚录入的 ssh 外部端口而非旧 NAT_EXT 表。
+        local _ext_ssh="$SSH_PORT" _m
+        for _m in ${map//,/ }; do [[ $_m == ssh=* ]] && _ext_ssh="${_m#ssh=}"; done
+        if [[ -n $spec ]] && ! nat_ports_contains "$_ext_ssh" "$spec"; then
+            warn "${label} 固定端口清单 [${spec}] 不含 SSH 外部端口 ${_ext_ssh}：若服务商未转发它，改端口后你将无法登录"
+            ask_yn "仍要继续（我确认该端口已转发）？" n \
+                || die "已取消：${label} 端口清单必须包含 SSH 外部端口 ${_ext_ssh}（或把该族设为端口全开放）"
+        fi
 
         # ---- 端口太少时：可只跑 SSH（不出代理节点），或只保留一个协议 ----
         if [[ -n $spec && $spec != *:* ]]; then
@@ -5175,14 +5333,24 @@ m_genconfig() {
     if [[ ${RERUN_MODE:-} == keep ]] && [[ -s $SB_CONF ]]; then
         # 协议选择与磁盘配置不一致时，keep 不会改 config.json —— 必须明确告知，
         # 否则用户以为 --protocols 已经生效，实际仍在跑旧协议组合。
-        local _has_vless=0 _has_hy2=0
-        grep -q '"type": "vless"' "$SB_CONF" 2>/dev/null && _has_vless=1
-        grep -q '"type": "hysteria2"' "$SB_CONF" 2>/dev/null && _has_hy2=1
-        if { protocol_enabled vless && (( _has_vless == 0 )); } \
-           || { ! protocol_enabled vless && (( _has_vless == 1 )); } \
-           || { protocol_enabled hy2 && (( _has_hy2 == 0 )); } \
-           || { ! protocol_enabled hy2 && (( _has_hy2 == 1 )); }; then
-            warn "本次 --protocols=${PROTOCOLS} 与 ${SB_CONF} 里的实际协议不一致；keep 不会改配置，要生效请用 --new-config 重跑模块 6,8,9"
+        # 五种协议逐一核对实际 config.json：此前只查 vless/hy2，改了 anytls/ss/tuic
+        # 却在 keep 下静默沿用旧配置，用户以为 --protocols 已生效。
+        local _pt _ptype _has _mismatch=""
+        for _pt in vless hy2 anytls ss tuic; do
+            case $_pt in
+                vless) _ptype=vless;; hy2) _ptype=hysteria2;; anytls) _ptype=anytls;;
+                ss) _ptype=shadowsocks;; tuic) _ptype=tuic;;
+            esac
+            _has=0
+            grep -q "\"type\": \"${_ptype}\"" "$SB_CONF" 2>/dev/null && _has=1
+            if protocol_enabled "$_pt"; then
+                (( _has == 0 )) && _mismatch+=" ${_pt}(配置缺少)"
+            else
+                (( _has == 1 )) && _mismatch+=" ${_pt}(配置仍含)"
+            fi
+        done
+        if [[ -n $_mismatch ]]; then
+            warn "本次 --protocols=${PROTOCOLS} 与 ${SB_CONF} 里的实际协议不一致（${_mismatch# }）；keep 不会改配置，要生效请用 --new-config 重跑模块 6,8,9"
         fi
         # 上次在凭据/证书轮换中途被中断：state 与磁盘可能已经分叉（state 里是旧指纹、
         # 磁盘上是新证书，或反之）。必须明确提示，否则 keep 会按旧指纹继续 pin。
@@ -5242,11 +5410,20 @@ m_genconfig() {
         info "检测到 ${#NODE_IPS[@]} 个地址：${NODE_IPS[*]}"
         hy2_listen_addrs
         local hv="${#HY2_LISTEN_ADDRS[@]}" la; la="$(listen_any)"
-        if [[ ${HY2_SPLIT_BY_IP:-0} -eq 0 ]]; then
-            info "vless 监听 ${la} (单实例)；hy2 同族地址各 ≤1，监听 ${HY2_LISTEN_ADDRS[0]}（单实例，未绑定公网 IP）"
-        else
-            info "vless 监听 ${la} (单实例)；hy2 检测到同族多地址（≥2 个 v4 或 ≥2 个 v6），需按 IP 逐个监听 ${hv} 个入站"
+        local _lparts=""
+        protocol_enabled vless  && _lparts+="vless 监听 ${la} (通配)"
+        if protocol_enabled hy2; then
+            [[ -n $_lparts ]] && _lparts+="；"
+            if [[ ${HY2_SPLIT_BY_IP:-0} -eq 0 ]]; then
+                _lparts+="hy2 同族地址各 ≤1，监听 ${HY2_LISTEN_ADDRS[0]}（单实例，未绑定公网 IP）"
+            else
+                _lparts+="hy2 检测到同族多地址（≥2 个 v4 或 ≥2 个 v6），需按 IP 逐个监听 ${hv} 个入站"
+            fi
         fi
+        protocol_enabled anytls && { [[ -n $_lparts ]] && _lparts+="；"; _lparts+="anytls 监听 ${la}:${ANYTLS_PORT}"; }
+        protocol_enabled ss     && { [[ -n $_lparts ]] && _lparts+="；"; _lparts+="ss 监听 ${la}:${SS_PORT}"; }
+        protocol_enabled tuic   && { [[ -n $_lparts ]] && _lparts+="；"; _lparts+="tuic 监听 ${la}:${TUIC_PORT}"; }
+        [[ -n $_lparts ]] && info "启用协议监听：${_lparts}"
     fi
 
     if [[ -z $PRINT_CONFIG && -f $SB_CONF ]]; then
@@ -5600,7 +5777,7 @@ m_summary() {
             local _hx
             for _hx in "${NODE_IPS[@]:-}"; do
                 [[ -n $_hx ]] || continue
-                [[ -n "$(hop_range_for_ip "$_hx")" ]] && _hop_ips+=("$_hx")
+                [[ -n "$(hop_range_for_ip "$_hx")" ]] && nat_ip_needs "$_hx" hy2 && _hop_ips+=("$_hx")
             done
             if [[ -n $HOP_RANGE && ${#_hop_ips[@]} -gt 0 ]]; then
                 hop_note="端口跳跃 ${HOP_RANGE}（间隔 ${HOP_INTERVAL}~${HOP_INTERVAL_MAX}），生效于：${_hop_ips[*]}"
@@ -5664,7 +5841,7 @@ m_summary() {
         printf '[sing-box 客户端 outbounds —— 可直接复制]\n'
         printf '  节点名前缀：%s（自动识别机房城市；识别失败可交互手动输入，或用 --node-name 指定）\n' "$node_prefix_used"
         printf '  tag 形如「<城市> v4-vl」「<城市> v6.1-hy2」：v4/v6 为地址族，同族多地址时加点号序号\n'
-        printf '  顺序：先全部 vless，再全部 hy2\n'
+        printf '  顺序：vless → hy2 → anytls → ss → tuic（仅列已启用协议；按全部地址依次展开）\n'
         [[ -n ${NAT_V4_SERVICES:-} ]] \
             && printf '  v4 节点策略：%s（--nat-v4-services）\n' \
                 "$([[ ${NAT_V4_SERVICES,,} == ssh-only ]] && echo '端口只供 SSH，不生成 v4 代理节点' || echo "仅保留 ${NAT_V4_SERVICES}")"
@@ -5867,6 +6044,9 @@ show_status() {
     if [[ -f $STATE_FILE ]]; then
         info "状态文件：$STATE_FILE"
         grep -E '^(PROTOCOLS|SSH_PORT|DOMAIN|CLIENT_DOMAIN|CLIENT_DOMAIN_V4|CLIENT_DOMAIN_V6|CLIENT_DOMAIN_FORCE_IP|TZ_NAME|HY2_PORT|VLESS_PORT|ANYTLS_PORT|SS_PORT|TUIC_PORT|HOP_RANGE|SHAPER_RATE|REALITY_SNI|NAT_MODE|NAT_V4_OPEN|NAT_V6_OPEN|NAT_PORTS|NAT_V6_PORTS)=' "$STATE_FILE" 2>/dev/null | sed 's/^/    /' || true
+        if [[ -n ${HOP_RANGE:-} ]] && ! protocol_enabled hy2; then
+            warn "状态文件记录了 HOP_RANGE=${HOP_RANGE}，但当前未启用 hy2：端口跳跃实际不生效（重跑模块 3 会清空并清扫旧规则）"
+        fi
     else
         warn "未找到 $STATE_FILE，本机可能尚未执行过本脚本"
     fi
@@ -5890,11 +6070,20 @@ show_status() {
             "$(family_state_desc 4)" "$(family_state_desc 6)"
         nat_port_report
     fi
-    if [[ ${HY2_SPLIT_BY_IP:-0} -eq 1 ]]; then
-        printf '  服务端入站 : vless 监听 %s ；hy2 监听 %s（按 IP）\n' "$la" "${HY2_LISTEN_ADDRS[*]}"
-    else
-        printf '  服务端入站 : vless 监听 %s ；hy2 监听 %s\n' "$la" "${HY2_LISTEN_ADDRS[0]}"
+    local _st_parts=""
+    protocol_enabled vless && _st_parts+="vless 监听 ${la}"
+    if protocol_enabled hy2; then
+        [[ -n $_st_parts ]] && _st_parts+="；"
+        if [[ ${HY2_SPLIT_BY_IP:-0} -eq 1 ]]; then
+            _st_parts+="hy2 监听 ${HY2_LISTEN_ADDRS[*]}（按 IP）"
+        else
+            _st_parts+="hy2 监听 ${HY2_LISTEN_ADDRS[0]}"
+        fi
     fi
+    protocol_enabled anytls && { [[ -n $_st_parts ]] && _st_parts+="；"; _st_parts+="anytls:${ANYTLS_PORT}"; }
+    protocol_enabled ss     && { [[ -n $_st_parts ]] && _st_parts+="；"; _st_parts+="ss:${SS_PORT}"; }
+    protocol_enabled tuic   && { [[ -n $_st_parts ]] && _st_parts+="；"; _st_parts+="tuic:${TUIC_PORT}"; }
+    printf '  服务端入站 : %s\n' "${_st_parts:-未启用代理协议}"
     hr
     if command -v ss >/dev/null; then
         info "监听端口："
@@ -6060,6 +6249,7 @@ cmd_doctor() {
     protocol_enabled hy2    && doctor_port_check udp "$HY2_PORT"   "Hysteria2 (UDP)"
     protocol_enabled anytls && doctor_port_check tcp "$ANYTLS_PORT" "AnyTLS (TCP)"
     protocol_enabled ss     && doctor_port_check tcp "$SS_PORT"     "SS2022 (TCP)"
+    protocol_enabled ss     && doctor_port_check udp "$SS_PORT"     "SS2022 (UDP)"
     protocol_enabled tuic   && doctor_port_check udp "$TUIC_PORT"   "TUIC (UDP)"
     if [[ -n $DOMAIN && -s ${SB_DIR}/cert/fullchain.cer ]]; then
         doctor_port_check tcp "$FALLBACK_PORT" "Caddy 回落伪装站 (TCP)"
@@ -6161,8 +6351,9 @@ cmd_doctor() {
         done
         # 端口跳跃 DNAT（只在启用且该族全开放时应当存在；v4 / v6 的 nat 表分开查，
         # 此前只查 v4 —— NAT 机型 v4 受限、v6 全开放时，v6 的 DNAT 缺失体检完全看不见）
-        local _doct_hop_v4=0 _doct_hop_v6=0
-        if [[ -n $HOP_RANGE ]]; then
+        local _doct_hop_v4=0 _doct_hop_v6=0 _hop_eff="${HOP_RANGE:-}"
+        protocol_enabled hy2 || _hop_eff=""
+        if [[ -n $_hop_eff ]]; then
             if [[ ${NAT_ACTIVE:-0} -eq 1 ]]; then
                 [[ ${NAT_V4_OPEN:-0} -eq 1 ]] && _doct_hop_v4=1   # 受限族没有整段 DNAT，不作要求
                 [[ ${NAT_V6_OPEN:-0} -eq 1 && $_nat6_ok -eq 1 ]] && _doct_hop_v6=1
@@ -6198,8 +6389,8 @@ cmd_doctor() {
             fi
             _stale="$(printf '%s\n' "$_stale_src" \
                 | awk -v p=":${HY2_PORT}" '$0 ~ /--dport [0-9]+:[0-9]+/ && index($0, "--to-destination " p) {for(i=1;i<=NF;i++) if($i=="--dport"){print $(i+1); exit}}' || true)"
-            if [[ -n $_stale && "$_stale" != "$HOP_RANGE" ]]; then
-                dchk warn "发现残留端口跳跃 DNAT（v${_stale_fam}）" "范围 ${_stale} → :${HY2_PORT}（当前配置 ${HOP_RANGE:-无}）；不需要请重跑 --uninstall 或手动删除"
+            if [[ -n $_stale && "$_stale" != "$_hop_eff" ]]; then
+                dchk warn "发现残留端口跳跃 DNAT（v${_stale_fam}）" "范围 ${_stale} → :${HY2_PORT}（当前配置 ${_hop_eff:-无}）；不需要请重跑 --uninstall 或手动删除"
             fi
         done
     fi
@@ -6300,7 +6491,7 @@ cmd_doctor() {
 # stdout 只含一份合法 JSON（人类可读文本一律走 stderr 的 info/ok/warn），
 # 供面板 / 批量管理工具解析：服务状态、分族端口、NAT 策略、凭据存在性（不含凭据明文）。
 cmd_status_json() {
-    local -a _ip_items=() _svc_items=()
+    local -a _ip_items=() _svc_items=() _proto_items=()
     local _x _s
     # 先过一遍设置校验：state.env 被手工改坏（如端口带前导零）时，
     # 给出指向 state.env 的明确报错，而不是拼出一份 json.load 必失败的 JSON。
@@ -6312,6 +6503,9 @@ cmd_status_json() {
     for _x in sing-box caddy fail2ban; do
         _s="$(svc_state "$_x")"
         _svc_items+=("$(j_obj '                ' "$(j_kv name "$_x")" "$(j_kv state "$_s")")")
+    done
+    for _x in vless hy2 anytls ss tuic; do
+        protocol_enabled "$_x" && _proto_items+=("\"$_x\"")
     done
 
     local _d4="${CLIENT_DOMAIN_V4:-}" _d6="${CLIENT_DOMAIN_V6:-}"
@@ -6327,6 +6521,7 @@ cmd_status_json() {
     j_obj '' \
         "\"mode\": \"$( [[ ${MANAGE_ONLY:-0} -eq 1 ]] && echo manage_only || echo proxy )\"" \
         "$(j_kv state_file "$STATE_FILE")" \
+        "\"protocols\": $(j_arr '        ' "${_proto_items[@]}")" \
         "\"ssh\": $(j_obj '        ' \
             "$(j_lit port "$SSH_PORT")" \
             "$(j_lit v4_external "$(ssh_port_for_family 4)")" \
@@ -6359,6 +6554,9 @@ cmd_status_json() {
             "\"uuid\": $( [[ -n $UUID ]] && printf true || printf false )" \
             "\"reality_key\": $( [[ -n $REALITY_PRIV ]] && printf true || printf false )" \
             "\"hy2_password\": $( [[ -n $HY2_PW && $HY2_PW != changeme ]] && printf true || printf false )" \
+            "\"anytls_password\": $( [[ -n $ANYTLS_PW && $ANYTLS_PW != changeme ]] && printf true || printf false )" \
+            "\"ss_password\": $( [[ -n $SS_PW ]] && printf true || printf false )" \
+            "\"tuic_credentials\": $( [[ -n $TUIC_UUID && -n $TUIC_PW && $TUIC_PW != changeme ]] && printf true || printf false )" \
             "\"cert_hash\": $( [[ -n $CERT_HASH ]] && printf true || printf false )" \
             "\"cert_fingerprint\": $( [[ -n $CERT_SHA256 ]] && printf true || printf false )")" \
         "\"cert\": $(j_obj '        ' \
@@ -6563,17 +6761,12 @@ cmd_uninstall() {
         ipt_un "$_fw" INPUT -p tcp --dport "$VLESS_PORT" -j ACCEPT
         ipt_un "$_fw" INPUT -p tcp --dport "$FALLBACK_PORT" -j ACCEPT
         ipt_un "$_fw" INPUT -p udp --dport "$HY2_PORT" -j ACCEPT
-        # 多协议端口：模块 3 按 protocol_enabled 逐协议放行，卸载必须对称删干净
-        if protocol_enabled anytls; then
-            ipt_un "$_fw" INPUT -p tcp --dport "$ANYTLS_PORT" -j ACCEPT
-        fi
-        if protocol_enabled ss; then
-            ipt_un "$_fw" INPUT -p tcp --dport "$SS_PORT" -j ACCEPT
-            ipt_un "$_fw" INPUT -p udp --dport "$SS_PORT" -j ACCEPT
-        fi
-        if protocol_enabled tuic; then
-            ipt_un "$_fw" INPUT -p udp --dport "$TUIC_PORT" -j ACCEPT
-        fi
+        # 多协议端口：无条件删除（ipt_un 幂等）。不能按当前 protocol_enabled 判断：
+        # PROTOCOLS 可能已被 --protocols 改动或 state 丢失，否则旧协议的放行规则会残留。
+        ipt_un "$_fw" INPUT -p tcp --dport "$ANYTLS_PORT" -j ACCEPT
+        ipt_un "$_fw" INPUT -p tcp --dport "$SS_PORT" -j ACCEPT
+        ipt_un "$_fw" INPUT -p udp --dport "$SS_PORT" -j ACCEPT
+        ipt_un "$_fw" INPUT -p udp --dport "$TUIC_PORT" -j ACCEPT
         # 80 放行只有本脚本部署过回落站时才删：非本脚本的站点可能同样依赖 80，
         # 规则本身无法区分归属，只能按「回落站是否 ours」决定
         if (( _caddy_ours )); then
@@ -6583,16 +6776,30 @@ cmd_uninstall() {
             ipt_un "$_fw" INPUT -p udp --dport "$HOP_RANGE" -j ACCEPT
             ipt_un "$_fw" -t nat PREROUTING -p udp --dport "$HOP_RANGE" -j DNAT --to-destination ":${HY2_PORT}"
         fi
-        # 残留清扫：历史 HOP_RANGE / 手工改过范围的整段 DNAT 也要删，
-        # 否则卸载后这些段仍被转发到已停止的 hy2 端口。
-        local _stale_r
-        while IFS= read -r _stale_r; do
-            [[ -n $_stale_r ]] || continue
-            [[ "$_stale_r" == "$HOP_RANGE" ]] && continue
-            ipt_un "$_fw" -t nat PREROUTING -p udp --dport "$_stale_r" -j DNAT --to-destination ":${HY2_PORT}" \
-                && warn "${_fw} 已清理残留端口跳跃 DNAT：${_stale_r} → :${HY2_PORT}"
-        done < <("$_fw" -t nat -S PREROUTING 2>/dev/null \
-            | awk -v p=":${HY2_PORT}" '$0 ~ /--dport [0-9]+:[0-9]+/ && index($0, "--to-destination " p) {for(i=1;i<=NF;i++) if($i=="--dport"){print $(i+1); exit}}' || true)
+        # 残留清扫：历史 HOP_RANGE 的整段 INPUT 放行与任意目标端口的整段 DNAT 也要删，
+        # 否则改过范围 / 换过 hy2 端口后卸载仍会残留放行或转发到已停止的端口。
+        local _stale_line _stale_r _stale_d
+        while IFS= read -r _stale_line; do
+            [[ $_stale_line == *'-p udp '* && $_stale_line == *'--dport '*'-j ACCEPT' ]] || continue
+            _stale_r="${_stale_line#*--dport }"; _stale_r="${_stale_r%% -j*}"
+            [[ $_stale_r == *:* ]] || continue
+            [[ -n ${HOP_RANGE:-} && $_stale_r == "$HOP_RANGE" ]] && continue
+            if "$_fw" -C INPUT -p udp --dport "$_stale_r" -j ACCEPT 2>/dev/null; then
+                ipt_un "$_fw" INPUT -p udp --dport "$_stale_r" -j ACCEPT
+                warn "${_fw} 已清理残留端口跳跃放行：${_stale_r}"
+            fi
+        done < <("$_fw" -S INPUT 2>/dev/null | grep -E -- '-p udp .*--dport [0-9]+:[0-9]+ .*-j ACCEPT' || true)
+        while IFS= read -r _stale_line; do
+            [[ $_stale_line == *'-p udp '* && $_stale_line == *'--dport '*'-j DNAT'* ]] || continue
+            [[ $_stale_line == *'--to-destination '* ]] || continue
+            _stale_r="${_stale_line#*--dport }"; _stale_r="${_stale_r%% *}"
+            _stale_d="${_stale_line#*--to-destination }"; _stale_d="${_stale_d%% *}"
+            [[ $_stale_r == *:* && -n $_stale_d ]] || continue
+            if "$_fw" -t nat -C PREROUTING -p udp --dport "$_stale_r" -j DNAT --to-destination "$_stale_d" 2>/dev/null; then
+                ipt_un "$_fw" -t nat PREROUTING -p udp --dport "$_stale_r" -j DNAT --to-destination "$_stale_d"
+                warn "${_fw} 已清理残留端口跳跃 DNAT：${_stale_r} → ${_stale_d}"
+            fi
+        done < <("$_fw" -t nat -S PREROUTING 2>/dev/null | grep -E -- '-p udp .*--dport [0-9]+:[0-9]+ .*-j DNAT' || true)
         ipt_un "$_fw" -t nat PREROUTING -p udp --dport "$HY2_PORT" -j DNAT --to-destination ":${HY2_PORT}"
     done
     if command -v netfilter-persistent >/dev/null 2>&1; then
@@ -6878,7 +7085,7 @@ self_test() {
             HOP_RANGE='30000:50000'; \
             VLESS_PORT=443; HY2_PORT=16407; FALLBACK_PORT=8443; SSH_PORT=51736; \
             apply_nat_adaptation >/dev/null 2>&1; printf '%s' "$HOP_RANGE" )"
-    st_eq '显式 --hop-range 时 NAT 不强行关闭' '40000:40100' \
+    st_eq '两族均受限时显式 --hop-range 清空（不生效不留假状态）' '' \
         "$( collect_local_addrs() { printf '%s\n' '10.0.0.5'; }; BIND_MAP=(); \
             CLI_SET=(); CLI_SET[HOP_RANGE]=1; \
             NAT_MODE=auto; NAT_PORTS=''; NAT_MAP=''; NAT_V6_OPEN=0; NAT_V4_SERVICES=''; \
@@ -7622,24 +7829,35 @@ main() {
     # 只读命令与动作选项（--rotate-secrets / --uninstall）同用时，动作分支在后面
     # 会被只读分支提前 exit 掉 —— 静默吞掉会让用户以为轮换 / 卸载已经做了。
     if [[ ${ROTATE_SECRETS:-0} -eq 1 || ${UNINSTALL:-0} -eq 1 ]] \
-       && [[ -n $PRINT_OUTBOUNDS || -n $PRINT_CONFIG || -n $SHOW_STATUS || -n $DOCTOR ]]; then
+       && [[ -n $PRINT_OUTBOUNDS || -n $PRINT_CONFIG || -n $SHOW_STATUS || -n $DOCTOR \
+             || ${TUI:-0} -eq 1 || ${NAT_ONLY:-0} -eq 1 || ${ROLLBACK_CONFIG:-0} -eq 1 || ${NODE_LIST:-0} -eq 1 ]]; then
         if [[ ${UNINSTALL:-0} -eq 1 ]]; then
-            warn "--uninstall 是写操作，与只读命令（--status / --doctor / --print-*）同用时不会执行；请单独运行"
+            warn "--uninstall 是写操作，与只读命令/独立面板同用时不会执行；请单独运行"
         else
-            warn "--rotate-secrets 是写操作，与只读命令（--status / --doctor / --print-*）同用时不会执行；请单独运行"
+            warn "--rotate-secrets 是写操作，与只读命令/独立面板同用时不会执行；请单独运行"
         fi
+    fi
+    # --node-add/--node-del 同为写操作：与只读命令或独立动作同用时不执行，必须留痕
+    if [[ -n ${NODE_OP:-} ]] \
+       && [[ -n $PRINT_OUTBOUNDS || -n $PRINT_CONFIG || -n $SHOW_STATUS || -n $DOCTOR \
+             || ${TUI:-0} -eq 1 || ${UNINSTALL:-0} -eq 1 || ${NAT_ONLY:-0} -eq 1 \
+             || ${NODE_LIST:-0} -eq 1 || ${ROLLBACK_CONFIG:-0} -eq 1 \
+             || ${ONLY_FEATURES:-} == *keepalive* ]]; then
+        warn "--node-${NODE_OP} 是写操作，与只读命令/独立动作同用时不会执行；请单独运行"
     fi
 
     if [[ ${TUI:-0} -eq 1 ]]; then
         [[ $EUID -eq 0 ]] || die "TUI 需要 root（sudo -i 后执行）"
         preflight
         load_state
+        validate_protocols
         run_tui
         exit 0
     fi
 
     if [[ -n $PRINT_OUTBOUNDS ]]; then
         load_state
+        validate_protocols
         # 「只做管理」不产出任何节点：仍给一份合法空 JSON，保持 stdout 纯净、便于脚本消费。
         if [[ ${MANAGE_ONLY:-0} -eq 1 ]]; then
             printf '  只做管理、不跑代理：不生成客户端 outbounds（恢复请加 --no-manage-only）\n' >&2
@@ -7669,6 +7887,7 @@ main() {
 
     if [[ -n $PRINT_CONFIG ]]; then
         load_state
+        validate_protocols
         # 不部署 sing-box 就没有服务端配置可渲染；报错比给出一份用不上的 JSON 更诚实。
         if [[ ${MANAGE_ONLY:-0} -eq 1 ]]; then
             printf '  只做管理、不跑代理：未部署 sing-box，没有服务端 config.json 可渲染。\n' >&2
@@ -7692,6 +7911,10 @@ main() {
 
     if [[ ${NAT_ONLY:-0} -eq 1 ]]; then
         [[ $EUID -eq 0 ]] || die "NAT 向导需要 root"
+        # interactive_nat_wizard 在 stdin 不可读时会直接 return 0：若继续 save_state
+        # 就会打印「已保存」却什么都没改。这里先拦住非交互调用。
+        [[ -z ${ASSUME_YES:-} && ${NAT_WIZARD:-auto} == on || ( -z ${ASSUME_YES:-} && ( -t 0 || -p /dev/stdin || -f /dev/stdin ) ) ]] \
+            || die "--nat-wizard-only 需要交互输入（不能与 --yes 同用）；非交互请直接传 --nat-ports / --nat-map / --nat-v*-services"
         preflight
         load_state
         interactive_nat_wizard
@@ -7706,7 +7929,6 @@ main() {
         show_node_list
         exit 0
     fi
-    apply_node_op
     apply_only_features
     # --only keepalive：独立动作，不跑任何模块，只装/更新保活单元
     if [[ ${ONLY_KEEPALIVE:-0} -eq 1 ]]; then
@@ -7748,7 +7970,11 @@ main() {
         exit $?
     fi
 
-    # 从这里开始是写路径（向导写 state、模块写配置/防火墙）：先拿实例互斥锁。
+    # 到这里所有只读/独立动作分支都已结束，才是真正的写路径。
+    # --node-add/--node-del 必须在此处（而不是只读分支之前）应用，否则 --status 等
+    # 只读命令会看到被改写的内存 PROTOCOLS，甚至在单协议 state 上被提前 die。
+    apply_node_op
+
     # ERR trap 必须在进入向导 / NAT 适配之前就装好：这几段若发生非 die 的意外失败，
     # set -e 会静默退出，没有行号输出会让用户完全摸不着头脑。
     trap 'rc=$?; err "脚本在第 ${LINENO} 行出错（退出码 ${rc}）。已完成步骤不会自动回滚，请查看上方输出。"; exit $rc' ERR
@@ -7765,7 +7991,7 @@ main() {
             die "本机为「只做管理」模式，没有代理凭据可轮换；恢复代理部署请先 --no-manage-only --nat-wizard"
         fi
         hr
-        printf '  --rotate-secrets 将只轮换 UUID / short_id / hy2 密码 / obfs 密码：\n'
+        printf '  --rotate-secrets 将只轮换各协议会话凭据（UUID / short_id / hy2 / obfs / AnyTLS / SS2022 / TUIC）：\n'
         printf '    服务端配置与客户端交付文件重写、sing-box 重启；Reality 密钥与证书不变。\n'
         printf '    现有客户端配置与分享链接全部作废，需要重新导入。\n'
         hr

@@ -30,7 +30,7 @@ bash vps-init.sh --uninstall           # 卸载（加 --purge-state 连状态一
 
 ## 特性
 
-- **9 模块化**：`--modules` 自由选择执行范围，全幂等可重跑
+- **10 模块化**：`--modules` 自由选择执行范围，全幂等可重跑；内置五协议（VLESS-Reality / Hysteria2 / AnyTLS / Shadowsocks 2022 / TUIC）
 - **NAT 机型分族适配**：v4/v6 独立端口策略、可选 UDP 端口跳跃（默认关闭，`--hop` 开启并同步防火墙）、ssh-only 模式
 - **安全默认**：重跑默认沿用旧配置；凭据原子落盘（0600）；实例互斥锁
 - **机器可读**：`--status --json` / `--doctor --json` 输出纯 JSON

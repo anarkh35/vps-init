@@ -15,11 +15,11 @@ sing-box 安装、Reality 回落站、配置生成、交付汇总。跑完直接
 | 2 | SSH 加固 | 改端口（默认 51736）、写入公钥、禁密码登录、无公钥时**保留密码登录**防锁死、校验失败自动回滚 |
 | 3 | 防火墙 | iptables/ip6tables 幂等规则 + UDP 端口跳跃 NAT、INPUT 默认 DROP、自动备份与持久化 |
 | 4 | fail2ban | `jail.local`（sshd 跟随自定义端口 + recidive） |
-| 5 | TCP 调优 | **只安装 tcpfit**（`/usr/local/bin/tcpfit`），不做任何自动调优；调优由你手动执行 |
+| 5 | TCP 调优 | 安装 tcpfit（`/usr/local/bin/tcpfit`）并默认**自动调优**（未调优时自动执行 `tcpfit tune --role proxy`）；`--no-tcpfit-apply` 可只安装不调优 |
 | 6 | sing-box | 官方脚本安装，生成 UUID / Reality 密钥 / 证书，输出 pinSHA256 指纹；重跑选「沿用旧配置」时**本模块整段跳过** |
 | 7 | Reality 回落站 | 有 `--domain` + `--cf-token`（或已有同域名证书）时：Caddy + acme.sh 签证书、8443 部署伪装站；否则**降级为公共站点握手，不装 Caddy、不部署伪装站** |
 | 8 | 配置生成 | 自动探测本机 v4/v6 地址 → 生成配置 → `sing-box check` 校验 → 启动；重跑选「沿用旧配置」时**不改写 config.json** |
-| 9 | 交付汇总 | 每个 IP 一条 vless:// 与 hysteria2:// 链接、**客户端 outbounds JSON**、二维码、写入 `/root/vps-init.info` |
+| 9 | 交付汇总 | 每个 IP 按启用的协议各生成一条分享链接（vless / hysteria2 / anytls / ss / tuic）、**客户端 outbounds JSON**、二维码、写入 `/root/vps-init.info` |
 
 ### 关键行为
 
@@ -93,11 +93,13 @@ bash vps-init.sh --print-outbounds --client-domain-v4 v4.example.com --client-do
 - 分族专属域名优先于共用域名：三个参数同时给也不会被共用值盖掉；`--no-client-domain`
   会把三个域名一起清空，避免 `state.env` 里残留的旧域名在重跑时回填。
 
-**TCP 调优只安装、不代劳**
+**TCP 调优（自动执行，可关闭）**
 
-模块 5 只做一件事：把 tcpfit 装到 `/usr/local/bin/tcpfit`。
-**不会**替你执行 `tune` / `shape`，也不会问你带宽 —— 调优是你的判断，
-脚本替你猜反而容易把线路调坏。装完会打印手动命令：
+模块 5 把 tcpfit 装到 `/usr/local/bin/tcpfit`，并**默认自动调优**：
+`TCPFIT_APPLY=auto` 时，首次或检测到尚未调优就执行 `tcpfit tune --role proxy`
+（给了 `--tcp-bw` 会带上 `--bw`；设 `TCPFIT_APPLY=off` 或 `--no-tcpfit-apply` 则**只安装不调优**）。
+`--tcpfit-apply oneclick`（或 `--tcpfit-oneclick`）在交互终端下还会运行约 10 分钟的官方一键向导。
+装完同样会打印可直接复制的命令（`shape` 整形脚本不会自动执行，由你按需运行）：
 
 ```bash
 tcpfit                                          # 交互式菜单
@@ -445,8 +447,8 @@ v4 / v6 节点、更不会把 selector 的 `default` 指向它。按推荐度排
   直接按「沿用旧配置」处理。
 - 选了「沿用旧配置」却又传了 `--ips` / `--vless-port` 等影响 `config.json` 的参数时，
   脚本会明确告警这些参数**不会写入配置**，并按 `state.env` 现值恢复（含 `--domain` /
-  `--reality-*` / `--tcp-keep-alive*` / `--hop-interval*` / 端口三件套 `--vless-port` /
-  `--hy2-port` / `--fallback-port` / `--hop-range`：否则模块 3 会按新端口下发防火墙、
+  `--reality-*` / `--tcp-keep-alive*` / `--hop-interval*` / 全部协议端口 `--vless-port` /
+  `--hy2-port` / `--anytls-port` / `--ss-port` / `--tuic-port` / `--fallback-port` / `--hop-range` / `--protocols`：否则模块 3 会按新端口下发防火墙、
   模块 7 会用新域名重写 Caddyfile、模块 9 会把线上不存在的参数打到终端，造出三方不一致）；
   要生效请改选「生成新配置」。
 - **例外：NAT 参数不在恢复链里**。keep 时携带 `--nat-*` 系列参数仍会实时生效
@@ -573,7 +575,7 @@ bash vps-init.sh --print-outbounds    # 客户端 outbounds
 | `--ips LIST` | 手动指定 IP（逗号分隔），留空自动探测；写 `auto` 强制重新探测。离线渲染（`--print-outbounds`）不做 NAT 自动判定：给的 IP 全是私网地址且未带 `--nat` 参数时会在 stderr 提示（NAT 机请带 `--nat --nat-ports … --nat-map …`，否则节点用的是内部端口、连不上） |
 | `--node-name NAME` | 客户端 tag 前缀；留空则**自动识别机房城市**（如 `洛杉矶` → `洛杉矶 v4-vl`）。识别失败时真实终端上的交互部署会询问手动输入，结果存入 `state.env`；非交互用本参数指定 |
 | `--web-page PATH` | 自定义伪装站 `index.html`；留空则用内置的「青山·一屏山色」页面 |
-| `--tcp-bw N` | 本机带宽（Mbps）。脚本不自动调优，此值只用于在模块 5 打印可直接复制的 `tcpfit tune --role proxy --bw N` 命令；不给则打印示例值 500 |
+| `--tcp-bw N` | 本机带宽（Mbps）。默认自动调优（`tcpfit tune --role proxy`）时传给 tcpfit；`--no-tcpfit-apply` 只安装时仅用于打印可直接复制的命令（不给则示例值 500） |
 | `--shaper-rate RATE` | 出向整形速率（Mbps 数字，如 `1000`）。只用于打印 `tcpfit shape --rate N`，不会自动执行；旧写法 `1000mbit` 仍兼容，打印时归一化为 `1000` |
 | `--bind-all` | 强制 hy2 统一监听 `::`、不按 IP 拆分（显式指定时优先于单 v4 的 `0.0.0.0`） |
 | `--hop` | **开启 Hy2 端口跳跃**（默认关闭）；默认区间 `30000:50000`，模块 3 同步下发整段 UDP 放行与 DNAT。已有部署在 keep 模式下会被 `state.env` 旧值覆盖（有告警），要改请配合 `--new-config` 或走 TUI「端口跳跃」面板 |
@@ -598,7 +600,7 @@ bash vps-init.sh --print-outbounds    # 客户端 outbounds
 | `--sb-bandwidth U:D` | **服务端** hy2 限速（上下行 Mbps，如 `200:500`；严格两段、仅一个冒号，三段值会被拒绝）；留空不限制 |
 | `--doctor` | 只读体检：**状态与凭据** / 服务 / 配置校验 / 监听端口 / 证书与指纹 / 防火墙关键规则（含 v4 / v6 分族的跳跃 DNAT；v6 侧缺失按提示降级）/ 客户端域名解析 / NAT 端口清单一次看完，详见「跑完之后」 |
 | `--json` | 与 `--status` / `--doctor` 搭配：输出机器可读 JSON（stdout 只含 JSON，NAT 端口清单等文本输出在 JSON 模式下自动关闭），供面板、批量管理工具或脚本解析；凭据只报存在性布尔，绝不含明文；`--status --json` 读取前先校验 state.env，被手工改坏时明确报错而不是产出解析失败的 JSON |
-| `--rotate-secrets` | 快速换钥匙：只轮换 UUID / short_id / hy2 密码 / obfs 密码并重写服务端配置与客户端交付、重启 sing-box（Reality 密钥与自签证书不变，pinSHA256 无需更新）；现有客户端全部作废，需重新导入。仅跑模块 6/8/9，比完整重跑快得多；与 `--modules` 同时给时以 6/8/9 为准（会提示覆盖），避免「提示在轮换、实际一个凭据都没动」；与 `--keep-config` 互斥（轮换必须重写配置，显式报错不静默覆盖） |
+| `--rotate-secrets` | 快速换钥匙：只轮换各协议会话凭据（UUID / short_id / hy2 / obfs / AnyTLS / SS2022 / TUIC）并重写服务端配置与客户端交付、重启 sing-box（Reality 密钥与自签证书不变，pinSHA256 无需更新）；现有客户端全部作废，需重新导入。仅跑模块 6/8/9，比完整重跑快得多；与 `--modules` 同时给时以 6/8/9 为准（会提示覆盖），避免「提示在轮换、实际一个凭据都没动」；与 `--keep-config` 互斥（轮换必须重写配置，显式报错不静默覆盖） |
 | `--uninstall` | 干净下线代理：停用并移除 sing-box、删除 `/etc/sing-box` 与 `/root` 交付文件（含凭据明文）、**拆除本脚本部署的 Caddy 回落站**（其证书就在 `/etc/sing-box` 里，不拆会留下起不来的 Caddy；用户自建的 Caddy 站点自动识别、不碰）、清除代理端口防火墙规则与跳跃 DNAT（先复核 SSH 放行仍在位）；保留 SSH 加固 / fail2ban / tcpfit；state.env 默认保留供日后重部署，加 `--purge-state` 一并删除 |
 | `--purge-state` | `--uninstall` 的修饰符：连 `state.env` 一起删除，彻底遗忘本机部署。单独使用不做任何事（会给一句提示后忽略） |
 
@@ -607,12 +609,12 @@ bash vps-init.sh --print-outbounds    # 客户端 outbounds
 ### 跑完之后
 
 - **客户端配置**：`/root/vps-init.client-outbounds.json`，直接粘进 sing-box 客户端的 `outbounds` 数组
-- **分享链接**：`/root/vps-init.info` 里每个 IP 一条 vless:// 与 hysteria2://，可直接导入
+- **分享链接**：`/root/vps-init.info` 里每个 IP 按启用协议各一条分享链接（vless:// / hysteria2:// / anytls:// / ss:// / tuic://），可直接导入
 - **查看全部结果**：`bash vps-init.sh --status`
 - **一键体检（只读，不改任何东西）**：`bash vps-init.sh --doctor`
   检查状态与凭据（config.json / state.env / 交付文件在位与凭据齐全）、sing-box / caddy /
   fail2ban 服务状态、`sing-box check` 配置校验、监听端口
-  （vless TCP / hy2 UDP / Caddy 回落）、防火墙关键规则（INPUT DROP、SSH 放行、跳跃 DNAT）、
+  （vless TCP / hy2 UDP / anytls TCP / ss TCP+UDP / tuic UDP / Caddy 回落）、防火墙关键规则（INPUT DROP、SSH 放行、跳跃 DNAT）、
   证书与指纹（自签证书在位与有效期、公钥哈希、链接 pinSHA256 与磁盘证书比对）、
   客户端域名是否解析到本机地址、NAT 内外端口清单。全绿 = 每项都通过；
   有 FAIL 时按提示逐项处理，WARN 通常是「本机没有装对应组件」的正常降级。
@@ -621,7 +623,7 @@ bash vps-init.sh --print-outbounds    # 客户端 outbounds
   都有 `status`（ok / warn / fail）、`name`、`detail`，外加 `summary` 计数，
   退出码语义与人类模式一致（有 fail 才返回 1）。
 - **泄露后快速换钥匙**：`bash vps-init.sh --rotate-secrets`
-  只轮换 UUID / short_id / hy2 密码 / obfs 密码，Reality 密钥与自签证书不动
+  只轮换各协议会话凭据（UUID / short_id / hy2 / obfs / AnyTLS / SS2022 / TUIC），Reality 密钥与自签证书不动
   （客户端 pinSHA256 无需更新）；服务端配置与客户端交付文件重写、sing-box 自动重启。
   交互下需确认；`--yes` 直接执行。
 - **彻底不跑了**：`bash vps-init.sh --uninstall`
@@ -637,7 +639,7 @@ bash vps-init.sh --print-outbounds    # 客户端 outbounds
 ## 客户端 outbounds 输出示例（2×v4 + 1×v6）
 
 节点名前缀是**机房城市**（自动识别；这里用 `洛杉矶` 演示，也可以 `--node-name` 指定）。
-顺序固定：**先全部 vless，再全部 hy2**；同族多个地址自动加点号序号（`v4.1` / `v4.2`），同族只有一个时不加序号（`v6`）。selector 默认走第一个 vless。
+顺序固定：**vless → hy2 → anytls → ss → tuic**（仅列已启用协议，按全部可用地址依次展开）；同族多个地址自动加点号序号（`v4.1` / `v4.2`），同族只有一个时不加序号（`v6`）。selector 默认走第一个可用协议的第一个节点（优先 vless）。
 
 > 下面是**完整输出**：1 个 selector + 3 个 vless + 3 个 hysteria2，**共 7 个对象**。密钥类字段此处用占位符表示；离线渲染（`--print-outbounds`）实际打印的是 `changeme` 这类占位值，IP 取 `--ips` 传入的值。
 >

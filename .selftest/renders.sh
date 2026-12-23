@@ -90,7 +90,7 @@ expect "不再输出 ignore_client_bandwidth" 'absent' "$(jq_py '"absent" if "ig
 
 echo "=========== R6 客户端：--no-hop 走单端口 ==========="
 run --print-outbounds --ips 1.2.3.4 --no-hop
-# 顺序已改为「先全部 vless，再全部 hy2」，所以按 tag 定位而不是按下标
+# 顺序为 vless → hy2 → anytls → ss → tuic（仅已启用协议），所以按 tag 定位而不是按下标
 expect "hy2 用 server_port" '16407' "$(jq_py '[o for o in d["outbounds"] if o.get("type")=="hysteria2"][0]["server_port"]')"
 expect "无 server_ports" 'absent' "$(jq_py '"absent" if "server_ports" not in [o for o in d["outbounds"] if o.get("type")=="hysteria2"][0] else "present"')"
 expect "vless 排在 hy2 之前" 'vless' "$(jq_py 'd["outbounds"][1]["type"]')"
@@ -591,6 +591,10 @@ expect "services 覆盖 sing-box/caddy/fail2ban" 'True' \
     "$(jq_py 'all(s["name"] in ("sing-box","caddy","fail2ban") for s in d["services"])')"
 expect "凭据只报存在性布尔、不含明文" 'True' \
     "$(jq_py 'all(v is True or v is False for v in d["credentials_present"].values())')"
+expect "status --json 输出 protocols 数组" 'True' \
+    "$(jq_py 'isinstance(d.get("protocols"), list) and len(d["protocols"])>=1')"
+expect "status --json 新协议凭据字段齐全" 'True' \
+    "$(jq_py 'all(k in d["credentials_present"] for k in ("anytls_password","ss_password","tuic_credentials"))')"
 # 渲染占位地址 203.0.113.10 只允许出现在离线渲染里；机器可读状态必须报真实探测结果
 expect "status --json 的 ips 不含渲染占位地址" 'True' \
     "$(jq_py '"203.0.113.10" not in d["client"]["ips"]')"
