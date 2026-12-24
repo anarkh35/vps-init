@@ -6,7 +6,6 @@
 source "$(dirname "${BASH_SOURCE[0]}")/relocate.sh"
 selftest_relocate_if_needed "$0" "$@"
 SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SCRIPT="$SELF/../vps-init.sh"
 # 渲染回归必须可离线、可重复：不查 GeoIP（否则每次渲染都要等外网，且结果随机房漂移）
 export VPS_INIT_SKIP_GEO=1

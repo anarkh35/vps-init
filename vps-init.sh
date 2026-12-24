@@ -303,7 +303,10 @@ REALITY_PUBLIC_PORT_DEFAULT="443"
 # 单文件部署时也要有像样的伪装站，所以把整页 gzip+base64 内嵌进来。
 # 41KB 的页面压到约 11KB，脚本体积可接受；部署时再解回 index.html。
 # 想换成自己的页面：--web-page /path/to/index.html（优先级高于本内置页）。
-BUNDLED_WEB_GZ_B64=$(cat <<'WEBPAGE_B64_EOF'
+# 惰性求值：只有真正要写内置回落页时才解出这段 base64，避免 --self-test /
+# --print-* / --status / --doctor 等只读路径每次启动都加载约 11KB 字面量并 fork 一次 cat。
+bundled_web_gz_b64() {
+cat <<'WEBPAGE_B64_EOF'
 H4sIAP8N22oC/809+5fbxLm/81cI09R2WXsl2fIj2d2WBCjcy+uQ9BxyORyQrbFXRLaMJO8DuueEttyQhJAAAVISGloCpD2X
 QHjmQeg59/4nbezN/tR/4X4zo7dmJHl3oWxpbEkz38x878dovHD3/Y8fOHT4iQeEZWdgLN21gD8EQx32FwsvLlcOPFbA95Cq
 Ld0lwN/CADmq0F1WLRs5i4XfHHqw0ioI8+GHQ3WAFgsrOlodmZZTELrm0EFDaLyqa87yooZW9C6qkIs5QR/qjq4aFburGmhR
@@ -427,7 +430,7 @@ Jov8l+/S8kV+I3a2KFaW2EEFg8ayj4/QMFDFbAVnQpuDBBhb83tA2E5jbBpx79GrkLC2QLmYiCf2KJrp
 6L4D+0PPcbZS/ebf3p2c/hDiLLKXaOvYqc1bV2julIH+VX0IzMGYPu2eJ7LghEWLfmDEc1O58ZT3ox3Ffdn93EixmKctjQFZ
 TXPHHWc+Y5fNo/uPQ903yh7lFua9F/7uWpin51wtzGOPZ+n/ASKXNXC7oQAA
 WEBPAGE_B64_EOF
-)
+}
 
 # ===== §0 默认参数（全脚本唯一的默认值来源） =====
 # 用 "${VAR:-默认}" 赋值是有意的：既给默认值，又保留"环境变量预置"这一既有用法
@@ -676,10 +679,9 @@ fetch_cache_path() {
 #   解压失败（缺 gzip/base64、base64 被截断）返回 1，由调用方退回默认 It works 页。
 write_bundled_web_page() {
     local out="$1" tmp="${1}.tmp"
-    [[ -n ${BUNDLED_WEB_GZ_B64:-} ]] || return 1
     command -v base64 >/dev/null 2>&1 || return 1
     command -v gzip   >/dev/null 2>&1 || return 1
-    printf '%s' "$BUNDLED_WEB_GZ_B64" | base64 -d 2>/dev/null | gzip -dc 2>/dev/null > "$tmp" || {
+    bundled_web_gz_b64 | base64 -d 2>/dev/null | gzip -dc 2>/dev/null > "$tmp" || {
         rm -f "$tmp" 2>/dev/null || true
         return 1
     }
@@ -1868,19 +1870,25 @@ rotate_session_credentials() {
 
 # 值里可能出现 " 或 \（例如 --web-page 的路径），直接内插会把引号配对弄坏，
 # 下次读回来就是一个被截断的值。写入转义、读取反转义，成对使用。
-state_escape() {
-    local s="$1"
-    s="${s//\\/\\\\}"
-    s="${s//\"/\\\"}"
-    s="${s//$'\n'/}"; s="${s//$'\r'/}"
-    printf '%s' "$s"
+# 原地版本（nameref）供 state.env 批量读写使用，省掉每个键一次 fork；
+# 保留 state_escape / state_unescape 的标准输出接口供外部与自检调用。
+state_escape_into() { # <目标变量名> <值>
+    local -n _vpsinit_se_ref="$1"
+    local _vpsinit_se_s="$2"
+    _vpsinit_se_s="${_vpsinit_se_s//\\/\\\\}"
+    _vpsinit_se_s="${_vpsinit_se_s//\"/\\\"}"
+    _vpsinit_se_s="${_vpsinit_se_s//$'\n'/}"; _vpsinit_se_s="${_vpsinit_se_s//$'\r'/}"
+    _vpsinit_se_ref="$_vpsinit_se_s"
 }
-state_unescape() {
-    local s="$1"
-    s="${s//\\\"/\"}"
-    s="${s//\\\\/\\}"
-    printf '%s' "$s"
+state_unescape_into() { # <目标变量名> <值>
+    local -n _vpsinit_su_ref="$1"
+    local _vpsinit_su_s="$2"
+    _vpsinit_su_s="${_vpsinit_su_s//\\\"/\"}"
+    _vpsinit_su_s="${_vpsinit_su_s//\\\\/\\}"
+    _vpsinit_su_ref="$_vpsinit_su_s"
 }
+state_escape() { local _vpsinit_se_out=""; state_escape_into _vpsinit_se_out "$1"; printf '%s' "$_vpsinit_se_out"; }
+state_unescape() { local _vpsinit_su_out=""; state_unescape_into _vpsinit_su_out "$1"; printf '%s' "$_vpsinit_su_out"; }
 
 rotate_old_baks() { # <glob模式> [保留份数=5]：时间戳备份轮转，防止 /root 无限堆积
     local pattern="$1" keep="${2:-5}"
@@ -1900,9 +1908,10 @@ tee_600() { # 与 tee 相同，但以 umask 077 创建目标文件：
 save_state() {
     mkdir -p "$STATE_DIR"
     vpsinit_register_tmp "${STATE_FILE}.tmp"
-    local k buf=""
+    local k _vpsinit_se_out buf=""
     for k in "${STATE_KEYS[@]}"; do
-        buf+="${k}=\"$(state_escape "${!k}")\""$'\n'
+        state_escape_into _vpsinit_se_out "${!k}"
+        buf+="${k}=\"${_vpsinit_se_out}\""$'\n'
     done
     # 原子写：state.env 是凭据的唯一记录，直接 `> 文件` 若在磁盘满/中断时截断，
     # 等于一次性丢失 UUID 与 Reality 私钥。先写临时文件再 mv，读者永远看不到半份文件。
@@ -1919,9 +1928,9 @@ save_state_key() { # <KEY>：只更新状态文件里的一行（不存在则追
 # 模块内单点持久化（如模块 1 的 TZ_NAME）不能用全量 save_state：那会把当前进程里
 # 所有 STATE_KEYS（含尚未还原的 CLI 参数、空着的 DOMAIN）一次性写进 state.env，
 # 覆盖掉用户上次的部署记录。这里只动一行，其余原样保留。
-    local _k="$1" _v _line
+    local _k="$1" _v="" _line
     [[ -n $_k ]] || return 0
-    _v="$(state_escape "${!_k}")"
+    state_escape_into _v "${!_k}"
     mkdir -p "$STATE_DIR"
     local _tmp="${STATE_FILE}.tmp"
     if ! ( umask 077
@@ -1957,7 +1966,7 @@ load_state() {
         # 白名单：state.env 是可以手工编辑的，不能盲信里面的键名
         [[ " ${STATE_KEYS[*]} " == *" ${k} "* ]] || continue
         v="${v#\"}"; v="${v%\"}"
-        v="$(state_unescape "$v")"
+        state_unescape_into v "$v"
         # 判据是「命令行是否显式指定过」，而不是「当前值是否为空」：
         # 大量参数自带内置默认值，用空值判断会让状态文件永远无法生效
         # （例如上次 --ssh-port 2222，本次 --modules 3 会错误地放行默认的 51736）
@@ -2000,70 +2009,68 @@ restore_credentials_for_keep() {
     [[ -n ${CLI_SET[UUID]:-} ]] || return 0
     [[ -f $STATE_FILE ]] || return 0
     local line k v
-    while IFS= read -r line; do
+    while IFS= read -r line || [[ -n $line ]]; do
+        line="${line%$'\r'}"
         [[ $line == *=* ]] || continue
         k="${line%%=*}"; v="${line#*=}"
         [[ " ${CRED_KEYS[*]} " == *" ${k} "* ]] || continue
         v="${v#\"}"; v="${v%\"}"
-        v="$(state_unescape "$v")"
+        state_unescape_into v "$v"
         printf -v "$k" '%s' "$v"
     done < "$STATE_FILE"
     unset 'CLI_SET[UUID]'
     warn "选择了「沿用旧配置」，命令行 --uuid 已忽略：以 ${STATE_FILE} 里的现有凭据为准，避免状态文件与 config.json 不一致"
 }
+# keep 下把命令行显式指定、但必须服从 state.env 的键一次性恢复。
+# 原实现每个键都重读一遍 state.env 并 fork 一次反转义（18 个服务端参数 = 18 次文件 I/O），
+# 这里单趟扫描只取 CLI_SET 命中的键；同时剥 \r，兼容 Windows 编辑器存成 CRLF 的 state.env。
+# 实际恢复的键列表通过 nameref 写回调用方变量（不能用 $(...) 命令替换：
+# 子 shell 里的 printf -v / unset CLI_SET 不会传回主 shell，用户体验成「恢复静默无效」）。
+# 缺键时保留 CLI 值不动。
+restore_state_keys_for_keep() { # <输出变量名> <键...>
+    local -n _vpsinit_rsk_out="$1"; shift
+    _vpsinit_rsk_out=""
+    [[ ${RERUN_MODE:-} == keep ]] || return 0
+    [[ -f $STATE_FILE ]] || return 0
+    local -A vals=()
+    local line k v _touched=""
+    while IFS= read -r line || [[ -n $line ]]; do
+        line="${line%$'\r'}"
+        [[ $line == *=* ]] || continue
+        k="${line%%=*}"; v="${line#*=}"
+        [[ -n ${CLI_SET[$k]:-} ]] || continue
+        v="${v#\"}"; v="${v%\"}"
+        state_unescape_into v "$v"
+        vals["$k"]="$v"
+    done < "$STATE_FILE"
+    for k in "$@"; do
+        [[ -n ${vals[$k]+x} ]] || continue
+        printf -v "$k" '%s' "${vals[$k]}"
+        unset "CLI_SET[$k]"
+        _touched+=" ${k}"
+    done
+    _vpsinit_rsk_out="${_touched# }"
+}
 restore_client_domain_for_keep() {
     # 「沿用旧配置」时命令行给的 --client-domain 不能生效：模块 9 虽然不重写文件，
     # 但仍会把 outbounds 打到终端，如果沿用 CLI 的新域名就会显示一份线上并不存在的配置。
     # 与 restore_credentials_for_keep 同策略：以 state.env 为准恢复四个域名键。
-    [[ ${RERUN_MODE:-} == keep ]] || return 0
-    [[ -f $STATE_FILE ]] || return 0
-    local k line v _found
-    for k in CLIENT_DOMAIN CLIENT_DOMAIN_V4 CLIENT_DOMAIN_V6 CLIENT_DOMAIN_FORCE_IP; do
-        [[ -n ${CLI_SET[$k]:-} ]] || continue
-        v=""; _found=0
-        while IFS= read -r line; do
-            [[ $line == "$k="* ]] || continue
-            v="${line#*=}"; v="${v#\"}"; v="${v%\"}"; v="$(state_unescape "$v")"; _found=1; break
-        done < "$STATE_FILE"
-        # state 缺键（旧版本状态文件）时保留 CLI 值不动：把空串写回去会静默清掉用户参数
-        if [[ $_found -eq 1 ]]; then
-            printf -v "$k" '%s' "$v"
-            unset "CLI_SET[$k]"
-        fi
-    done
-    return 0
+    local _ignored
+    restore_state_keys_for_keep _ignored CLIENT_DOMAIN CLIENT_DOMAIN_V4 CLIENT_DOMAIN_V6 CLIENT_DOMAIN_FORCE_IP
 }
 restore_server_params_for_keep() {
     # 「沿用旧配置」时命令行给的服务端参数不能生效：config.json 不会被重写，
     # 但模块 7 仍会用新 DOMAIN 重写 Caddyfile / 复用证书，模块 9 仍会把带新
     # 参数的 outbounds 打到终端 —— 都会造出「线上并不存在」的配置。
     # 与 restore_client_domain_for_keep 同策略：以 state.env 为准恢复。
-    [[ ${RERUN_MODE:-} == keep ]] || return 0
-    [[ -f $STATE_FILE ]] || return 0
-    local k line v _touched=""
-    # 端口三件套必须一并恢复：keep 下 config.json 不重写，sing-box 仍监听旧端口；
+    # 端口必须一并恢复：keep 下 config.json 不重写，sing-box 仍监听旧端口；
     # 但模块 3 防火墙 / 模块 9 分享链接会拿新端口下发 —— 新端口对外放行、旧端口才在监听，
     # 节点静默不可达（Reality 的 fallback-port 甚至会直接打断回落握手）。
-    for k in DOMAIN VLESS_PORT HY2_PORT FALLBACK_PORT REALITY_SNI REALITY_DEST REALITY_DEST_PORT \
+    local _touched
+    restore_state_keys_for_keep _touched DOMAIN VLESS_PORT HY2_PORT FALLBACK_PORT REALITY_SNI REALITY_DEST REALITY_DEST_PORT \
              TCP_KEEP_ALIVE TCP_KEEP_ALIVE_INTERVAL HOP_INTERVAL HOP_INTERVAL_MAX HOP_RANGE \
-             BIND_ALL PROTOCOLS ANYTLS_PORT SS_PORT TUIC_PORT; do
-        [[ -n ${CLI_SET[$k]:-} ]] || continue
-        v=""; _found=0
-        while IFS= read -r line; do
-            [[ $line == "$k="* ]] || continue
-            v="${line#*=}"; v="${v#\"}"; v="${v%\"}"; v="$(state_unescape "$v")"; _found=1; break
-        done < "$STATE_FILE"
-        # state 缺键（旧版本状态文件）时保留 CLI 值不动：把空串写回去会静默清掉用户参数，
-        # 而端口被清空后 need_port 的报错还指向 state，让人白查一轮。
-        if [[ $_found -eq 1 ]]; then
-            printf -v "$k" '%s' "$v"
-            unset "CLI_SET[$k]"
-            _touched+=" ${k}"
-        fi
-    done
-    if [[ -n $_touched ]]; then
-        warn "选择了「沿用旧配置」，命令行参数（${_touched# }）已忽略：以 ${STATE_FILE} 现值为准，避免状态文件 / config.json / Caddyfile 三者不一致"
-    fi
+             BIND_ALL PROTOCOLS ANYTLS_PORT SS_PORT TUIC_PORT
+    [[ -z $_touched ]] || warn "选择了「沿用旧配置」，命令行参数（${_touched}）已忽略：以 ${STATE_FILE} 现值为准，避免状态文件 / config.json / Caddyfile 三者不一致"
     return 0
 }
 ask_client_domain() { # <提示> <默认值> → 输出合法域名 / 空（清空）；输入 - 也视为清空
@@ -2580,11 +2587,18 @@ m_ssh() {
     fi
 
     if [[ -n $PUBKEY ]]; then
-        # 格式校验，避免把私钥或整段文本写进 authorized_keys 导致锁死
-        if ! printf '%s\n' "$PUBKEY" | grep -qE '^(ssh-rsa|ssh-ed25519|ssh-dss|ecdsa-sha2-nistp(256|384|521)|sk-(ssh-ed25519|ecdsa-sha2-nistp256))[[:space:]]+[A-Za-z0-9+/=]+'; then
-            err "公钥格式无法识别（应以 ssh-rsa / ssh-ed25519 / ecdsa-sha2-* / sk-* 开头）"
-            die "为避免锁死，已中止。请确认后用 --pubkey-file 重新执行"
-        fi
+        # 格式校验，避免把私钥或整段文本写进 authorized_keys 导致锁死。
+        # 用 bash 正则逐行校验而非 printf|grep -q：pipefail 下长输入会让 grep 提前退出，
+        # 上游 printf 吃 SIGPIPE（141）导致「合法公钥被误判格式错误」；逐行校验还能
+        # 拦住多行输入里混入的非法行（原实现只要任意一行匹配就放行）。
+        local _pk_line
+        while IFS= read -r _pk_line || [[ -n $_pk_line ]]; do
+            [[ -z ${_pk_line// /} ]] && continue
+            if [[ ! $_pk_line =~ ^(ssh-rsa|ssh-ed25519|ssh-dss|ecdsa-sha2-nistp(256|384|521)|sk-(ssh-ed25519|ecdsa-sha2-nistp256))[[:space:]]+[A-Za-z0-9+/=]+ ]]; then
+                err "公钥格式无法识别（应以 ssh-rsa / ssh-ed25519 / ecdsa-sha2-* / sk-* 开头）"
+                die "为避免锁死，已中止。请确认后用 --pubkey-file 重新执行"
+            fi
+        done <<< "$PUBKEY"
     fi
 
     mkdir -p /root/.ssh && chmod 700 /root/.ssh
@@ -3879,24 +3893,29 @@ EOF
 #   j_obj '' "${m[@]}"                                  # 渲染成一个块
 
 # JSON 字符串转义（RFC 8259）：\ " 以及全部控制字符
-json_escape() {
-    local s="$1"
-    s="${s//\\/\\\\}"        # 反斜杠必须最先处理，否则会把随后加上的转义再转义一遍
-    s="${s//\"/\\\"}"
-    s="${s//$'\t'/\\t}"
-    s="${s//$'\n'/\\n}"
-    s="${s//$'\r'/\\r}"
-    s="${s//$'\b'/\\b}"
-    s="${s//$'\f'/\\f}"
+# 原地版本用 nameref 直接写调用方局部量：渲染一份配置要调上百次 j_kv/json_escape，
+# 每次 $(json_escape ...) 都会 fork 一个子 shell（MSYS 上一次渲染可多花 1 秒以上）。
+# 变量名加固定前缀，避免与调用方传入的目标名碰撞。
+json_escape_into() { # <目标变量名> <值>
+    local -n _vpsinit_je_ref="$1"
+    local _vpsinit_je_s="$2"
+    _vpsinit_je_s="${_vpsinit_je_s//\\/\\\\}"   # 反斜杠必须最先处理，否则会把随后加上的转义再转义一遍
+    _vpsinit_je_s="${_vpsinit_je_s//\"/\\\"}"
+    _vpsinit_je_s="${_vpsinit_je_s//$'\t'/\\t}"
+    _vpsinit_je_s="${_vpsinit_je_s//$'\n'/\\n}"
+    _vpsinit_je_s="${_vpsinit_je_s//$'\r'/\\r}"
+    _vpsinit_je_s="${_vpsinit_je_s//$'\b'/\\b}"
+    _vpsinit_je_s="${_vpsinit_je_s//$'\f'/\\f}"
     # 其余控制字符（0x00-0x1F）不允许以字面出现在 JSON 里，直接剔除
-    if [[ $s == *[$'\001'-$'\037']* ]]; then
-        s="$(printf '%s' "$s" | tr -d '\001-\010\013\014\016-\037')"
+    if [[ $_vpsinit_je_s == *[$'\001'-$'\037']* ]]; then
+        _vpsinit_je_s="$(printf '%s' "$_vpsinit_je_s" | tr -d '\001-\010\013\014\016-\037')"
     fi
-    printf '%s' "$s"
+    _vpsinit_je_ref="$_vpsinit_je_s"
 }
+json_escape() { local _vpsinit_je_out=""; json_escape_into _vpsinit_je_out "$1"; printf '%s' "$_vpsinit_je_out"; }
 
 # j_kv <键> <值>        → "键": "已转义的值"
-j_kv()  { printf '"%s": "%s"' "$1" "$(json_escape "$2")"; }
+j_kv()  { local _vpsinit_je_out; json_escape_into _vpsinit_je_out "$2"; printf '"%s": "%s"' "$1" "$_vpsinit_je_out"; }
 # j_lit <键> <字面量>   → "键": 443 / true（数字与布尔不做字符串转义）
 # 这里会拒绝空值：端口/带宽这类量一旦漏填，渲染出 "server_port": , 的非法配置
 # 会一路带到 sing-box check 才炸，且报错指向 JSON 而不是真正的源头。
@@ -3911,23 +3930,29 @@ j_lit() {
 }
 
 # j_join <缩进> <行...>：每行加缩进、行间补逗号（末行不补）
-j_join() {
-    local indent="$1"; shift
-    local out="" sep="" line
-    for line in "$@"; do
-        out+="${sep}${indent}${line}"; sep=$',\n'
+# 同样提供原地版本供 j_obj / j_arr 直接写入局部量，省掉一层子 shell。
+j_join_into() { # <目标变量名> <缩进> <行...>
+    local -n _vpsinit_jj_ref="$1"
+    local _vpsinit_jji_indent="$2"; shift 2
+    local _vpsinit_jji_out="" _vpsinit_jji_sep="" _vpsinit_jji_line
+    for _vpsinit_jji_line in "$@"; do
+        _vpsinit_jji_out+="${_vpsinit_jji_sep}${_vpsinit_jji_indent}${_vpsinit_jji_line}"
+        _vpsinit_jji_sep=$',\n'
     done
-    printf '%s' "$out"
+    _vpsinit_jj_ref="$_vpsinit_jji_out"
 }
+j_join() { local _vpsinit_jj_out; j_join_into _vpsinit_jj_out "$@"; printf '%s' "$_vpsinit_jj_out"; }
 # j_obj <本层缩进> <成员行...>：渲染 {...}，成员缩进 = 本层缩进 + 4
 j_obj() {
     local indent="$1"; shift
-    printf '{\n%s\n%s}' "$(j_join "${indent}    " "$@")" "$indent"
+    local _vpsinit_jj_out; j_join_into _vpsinit_jj_out "${indent}    " "$@"
+    printf '{\n%s\n%s}' "$_vpsinit_jj_out" "$indent"
 }
 # j_arr <本层缩进> <元素行...>：渲染 [...]
 j_arr() {
     local indent="$1"; shift
-    printf '[\n%s\n%s]' "$(j_join "${indent}    " "$@")" "$indent"
+    local _vpsinit_jj_out; j_join_into _vpsinit_jj_out "${indent}    " "$@"
+    printf '[\n%s\n%s]' "$_vpsinit_jj_out" "$indent"
 }
 
 # ---------- §13 多 IP 探测 ----------
@@ -5283,7 +5308,7 @@ render_client_outbounds() {
     [[ -n $prefix ]] || prefix="$(sanitize_name "$(hostname 2>/dev/null || echo vps)")"
 
     # v4 端口不足时可以只生成部分协议的 v4 节点；tag 仍按 NODE_IPS 全量构建以保持索引对齐，
-    # 这里只挑出真正要下发的索引。顺序不变：先全部 vless，再全部 hy2。
+    # 这里只挑出真正要下发的索引。顺序固定：vless / hy2 / anytls / ss / tuic。
     local -a sel=() parts=() vl_i=() hy_i=() any_i=() ss_i=() tuic_i=()
     local i x
     for i in "${!NODE_IPS[@]}"; do
@@ -6172,6 +6197,16 @@ doctor_port_check() {
     return 0
 }
 
+# 同一行规则里必须同时命中当前范围与目标端口，才算「跳跃 DNAT 在位」。
+# 只看目标端口会把「旧范围指向同端口」的残留规则误判成当前配置生效。
+doctor_hop_dnat_ok() { # <iptables -S 输出> <范围> <目标端口>
+    local _rule
+    while IFS= read -r _rule; do
+        [[ $_rule == *"--dport $2 "* && $_rule == *"--to-destination :$3"* ]] && return 0
+    done <<< "$1"
+    return 1
+}
+
 cmd_doctor() {
     DOCTOR_FAILS=0; DOCTOR_WARNS=0; DOC_REC_ST=(); DOC_REC_NAME=(); DOC_REC_DETAIL=()
     if [[ ${DOCTOR_JSON:-0} -ne 1 ]]; then
@@ -6259,24 +6294,32 @@ cmd_doctor() {
 
     # ---- 5. 证书与指纹 ----
     dinfo "[5/7] 证书与指纹"
+    # 只启用 vless / ss 的机器本就不需要自签证书和公钥哈希：此前无论启用哪些协议
+    # 都会检查 CERT_HASH，导致纯 Reality 部署固定吃一条「未取到 hy2 公钥哈希」误报 warn。
+    local _doc_tls=0 _doc_hpkp=0
+    if protocol_enabled hy2 || protocol_enabled anytls || protocol_enabled tuic; then _doc_tls=1; fi
+    if protocol_enabled hy2 || protocol_enabled tuic; then _doc_hpkp=1; fi
     if command -v openssl >/dev/null 2>&1; then
-        if ! protocol_enabled hy2 && ! protocol_enabled anytls && ! protocol_enabled tuic; then
+        if (( _doc_tls == 0 )); then
             dchk warn "未启用 TLS 自签协议（hy2/anytls/tuic），跳过证书检查" "属正常形态"
-        elif [[ -s ${SB_DIR}/cert.crt ]]; then
-            local hy2_end
-            hy2_end="$(openssl x509 -in "${SB_DIR}/cert.crt" -noout -enddate 2>/dev/null | cut -d= -f2 || true)"
-            dchk ok "hy2 自签证书在位" "有效期至 ${hy2_end:-未知}"
         else
-            dchk fail "hy2 自签证书缺失（${SB_DIR}/cert.crt）" "重跑模块 6 并选「生成新配置」"
+            if [[ -s ${SB_DIR}/cert.crt ]]; then
+                local hy2_end
+                hy2_end="$(openssl x509 -in "${SB_DIR}/cert.crt" -noout -enddate 2>/dev/null | cut -d= -f2 || true)"
+                dchk ok "自签证书在位" "有效期至 ${hy2_end:-未知}"
+            else
+                dchk fail "自签证书缺失（${SB_DIR}/cert.crt）" "重跑模块 6 并选「生成新配置」"
+            fi
+            if [[ -n $CERT_HASH ]]; then
+                dchk ok "公钥哈希已生成（客户端 JSON 严格校验，需 sing-box ≥ 1.13）"
+            else
+                dchk warn "未取到公钥哈希，客户端 JSON 降级为 insecure"
+            fi
         fi
-        if [[ -n $CERT_HASH ]]; then
-            dchk ok "hy2 公钥哈希已生成（客户端 JSON 严格校验，需 sing-box ≥ 1.13）"
-        else
-            dchk warn "未取到 hy2 公钥哈希，客户端 JSON 降级为 insecure"
-        fi
-        # 链接里的 pinSHA256 用的是证书指纹（hex），与上面的公钥哈希不是同一个值；
+        # 链接里的 pinSHA256 / hpkp 用的是证书指纹（hex），与上面的公钥哈希不是同一个值；
         # 若状态文件记录与磁盘证书不一致，说明证书换过而状态没跟着更新。
-        if [[ -s ${SB_DIR}/cert.crt && -n $CERT_SHA256 ]]; then
+        # 仅 hy2 / tuic 会用到这个指纹，纯 anytls 部署不该因它报 fail。
+        if (( _doc_hpkp == 1 )) && [[ -s ${SB_DIR}/cert.crt && -n $CERT_SHA256 ]]; then
             local _fp
             # openssl 任一环节失败都不能让 errexit 退出 doctor；指纹取不到时
             # 明确 warn 而不是落进 else 分支谎报「一致」
@@ -6362,23 +6405,23 @@ cmd_doctor() {
                 [[ $_nat6_ok -eq 1 ]] && _doct_hop_v6=1
             fi
             if [[ $_doct_hop_v4 -eq 1 ]]; then
-                if [[ $_nat4 == *"--to-destination :${HY2_PORT}"* ]]; then
+                if doctor_hop_dnat_ok "$_nat4" "$_hop_eff" "$HY2_PORT"; then
                     dchk ok "端口跳跃 DNAT 在位（v4）" "${HOP_RANGE} → :${HY2_PORT}"
                 else
                     dchk fail "端口跳跃 DNAT 缺失（v4）" "重跑模块 3；并确认服务商防火墙/安全组已放行 ${HOP_RANGE} 的 UDP"
                 fi
             fi
             if [[ $_doct_hop_v6 -eq 1 ]]; then
-                if [[ $_nat6 == *"--to-destination :${HY2_PORT}"* ]]; then
+                if doctor_hop_dnat_ok "$_nat6" "$_hop_eff" "$HY2_PORT"; then
                     dchk ok "端口跳跃 DNAT 在位（v6）" "${HOP_RANGE} → :${HY2_PORT}"
                 else
                     dchk warn "端口跳跃 DNAT 缺失（v6）" "该族端口跳跃无效（内核/服务商常裁剪 IPv6 NAT）；仅影响 v6 侧跳跃，需要时重跑模块 3"
                 fi
             fi
         fi
-        # 残留整段 DNAT（历史范围 / 手工改过）提示：不依赖当前 HOP_RANGE。
-        # v4 / v6 都要查（用已捕获的 _nat4 / _nat6，避免重复取数）；此前只查 v4，
-        # v6 侧残留（例如改范围 / 关闭跳跃后未清掉的旧 DNAT）体检完全看不见。
+        # 残留整段 DNAT（历史范围 / 手工改过）提示：不依赖当前 HOP_RANGE，且列全所有残留范围
+        # （原实现 awk 命中首条就 exit，多条残留只报第一条，容易误以为清理干净）。
+        # v4 / v6 都要查（用已捕获的 _nat4 / _nat6，避免重复取数）。
         local _stale _stale_fam _stale_src
         for _stale_fam in 4 6; do
             if [[ $_stale_fam == 4 ]]; then
@@ -6388,8 +6431,8 @@ cmd_doctor() {
                 _stale_src="$_nat6"
             fi
             _stale="$(printf '%s\n' "$_stale_src" \
-                | awk -v p=":${HY2_PORT}" '$0 ~ /--dport [0-9]+:[0-9]+/ && index($0, "--to-destination " p) {for(i=1;i<=NF;i++) if($i=="--dport"){print $(i+1); exit}}' || true)"
-            if [[ -n $_stale && "$_stale" != "$_hop_eff" ]]; then
+                | awk -v p=":${HY2_PORT}" '$0 ~ /--dport [0-9]+:[0-9]+/ && index($0, "--to-destination " p) {for(i=1;i<=NF;i++) if($i=="--dport" && !s[$(i+1)]++){printf "%s%s", (n++?", ":""), $(i+1); break}}' || true)"
+            if [[ -n $_stale && $_stale != "$_hop_eff" ]]; then
                 dchk warn "发现残留端口跳跃 DNAT（v${_stale_fam}）" "范围 ${_stale} → :${HY2_PORT}（当前配置 ${_hop_eff:-无}）；不需要请重跑 --uninstall 或手动删除"
             fi
         done
@@ -6414,8 +6457,9 @@ cmd_doctor() {
         # 客户端实际会用的域名：分族专属 > 共用 > --domain（与 client_host_for 同一条链）
         local dom_v4="${CLIENT_DOMAIN_V4:-${CLIENT_DOMAIN:-}}"
         local dom_v6="${CLIENT_DOMAIN_V6:-${CLIENT_DOMAIN:-}}"
-        if [[ -z $dom_v4 && $(looks_like_domain "$DOMAIN" && echo 1 || echo 0) == 1 ]]; then dom_v4="$DOMAIN"; fi
-        if [[ -z $dom_v6 && $(looks_like_domain "$DOMAIN" && echo 1 || echo 0) == 1 ]]; then dom_v6="$DOMAIN"; fi
+        local _dom_ok=0; looks_like_domain "$DOMAIN" && _dom_ok=1
+        if [[ -z $dom_v4 && $_dom_ok -eq 1 ]]; then dom_v4="$DOMAIN"; fi
+        if [[ -z $dom_v6 && $_dom_ok -eq 1 ]]; then dom_v6="$DOMAIN"; fi
         local fam dom need recs hit
         for fam in 4 6; do
             if [[ $fam == 4 ]]; then dom="$dom_v4"; need="A"; else dom="$dom_v6"; need="AAAA"; fi
@@ -7385,7 +7429,8 @@ self_test() {
     st_eq 'ask_client_domains 两族都清空时共用域名一并清掉' '//' "$(_st_ask_probe_clear)"
     st_eq 'keep 模式会恢复客户端域名（防摘要打印不存在的配置）' '1' \
         "$( declare -f main | grep -qF 'restore_client_domain_for_keep' && \
-            declare -f restore_client_domain_for_keep | grep -qF 'printf -v' && echo 1 || echo 0 )"
+            declare -f restore_client_domain_for_keep | grep -qF 'restore_state_keys_for_keep' && \
+            declare -f restore_state_keys_for_keep | grep -qF 'printf -v' && echo 1 || echo 0 )"
     st_eq 'json_vless_out / json_hy2_out / 分享链接都走 client_host_for' '1' \
         "$( declare -f json_vless_out | grep -qF 'client_host_for' && \
             declare -f json_hy2_out   | grep -qF 'client_host_for' && \

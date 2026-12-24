@@ -6,7 +6,6 @@
 source "$(dirname "${BASH_SOURCE[0]}")/relocate.sh"
 selftest_relocate_if_needed "$0" "$@"
 SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SELF/../vps-init.sh"
 # 被测脚本自带 set -Eeuo pipefail。作为测试台，这里必须关掉 -e：
 # 否则一条"期望失败"的调用（fetch_file 重试耗尽、need_port 拒绝非法值…）
@@ -1620,7 +1619,7 @@ chk "tuic 链接带 udp_relay_mode" '1' \
         tuic_link_for 0 | grep -c 'udp_relay_mode=native' )"
 # doctor/status 按协议门控：只跑 ss/tuic 的机器不应因 Reality/hy2 为空报 fail
 # 5 处凭据 + 6 处端口（ss 含 TCP+UDP）+ 1 处证书 + 跳跃检查，共 13 处协议门控
-chk "doctor 检查按协议门控" '13' \
+chk "doctor 检查按协议门控" '14' \
     "$( declare -f cmd_doctor | grep -c 'protocol_enabled vless\|protocol_enabled hy2\|protocol_enabled anytls\|protocol_enabled ss\|protocol_enabled tuic' )"
 chk "status JSON 端口含新协议" '3' \
     "$( declare -f cmd_status_json | grep -o 'j_lit anytls\|j_lit ss\|j_lit tuic' | wc -l | tr -d ' ' )"
@@ -1806,6 +1805,36 @@ chk "交互向导协议默认值取现状" '1' \
     "$( declare -f interactive_feature_wizard | grep -cF '_defp+="${_defp:+,}1"' )"
 chk "帮助补齐新协议端口与协议开关" '1' \
     "$( grep -c '^  --protocols LIST' "$SELF/../vps-init.sh" )"
+
+echo "=========== T65 渲染/状态效率与体检准确性 ==========="
+chk "json_escape_into 原地转义引号与反斜杠" 'a\"b\\c' \
+    "$( _vpsinit_je_out=""; json_escape_into _vpsinit_je_out 'a"b\c'; printf '%s' "$_vpsinit_je_out" )"
+chk "j_kv 走原地转义输出不变" '"k": "a\"b"' "$( j_kv k 'a"b' )"
+chk "j_arr 原地拼接输出不变" $'[\n      "a",\n      "b"\n  ]' "$( j_arr '  ' '"a"' '"b"' )"
+chk "state_escape_into / state_unescape_into 成对可逆" 'a"b\c' \
+    "$( _vpsinit_se_out=""; _vpsinit_su_out=""; state_escape_into _vpsinit_se_out 'a"b\c'; state_unescape_into _vpsinit_su_out "$_vpsinit_se_out"; printf '%s' "$_vpsinit_su_out" )"
+chk "内置伪装站 base64 惰性求值" '1' \
+    "$( [[ -z ${BUNDLED_WEB_GZ_B64+x} ]] && declare -F bundled_web_gz_b64 >/dev/null && echo 1 || echo 0 )"
+chk "write_bundled_web_page 调用惰性函数" '1' \
+    "$( declare -f write_bundled_web_page | grep -cF 'bundled_web_gz_b64 | base64 -d' )"
+chk "keep 恢复链单趟扫描 state.env" '1' \
+    "$( declare -f restore_state_keys_for_keep | grep -c 'while IFS= read -r line' )"
+chk "keep 恢复链兼容 CRLF state.env" 'old.example.com' \
+    "$( _t21_env; STATE_DIR="$SELF/state-crlf-keep"; STATE_FILE="$STATE_DIR/state.env"; \
+        rm -rf "$STATE_DIR"; mkdir -p "$STATE_DIR"; \
+        printf 'DOMAIN="old.example.com"\r\n' > "$STATE_FILE"; \
+        RERUN_MODE=keep; DOMAIN='new.example.com'; declare -A CLI_SET=([DOMAIN]=1); \
+        restore_server_params_for_keep >/dev/null 2>&1; _r="$DOMAIN"; \
+        rm -rf "$STATE_DIR"; RERUN_MODE=''; printf '%s' "$_r" )"
+chk "doctor 跳跃 DNAT 同时核对范围与目标端口" '1' \
+    "$( _rules=$'-A PREROUTING -p udp --dport 30000:40000 -j DNAT --to-destination :16407\n-A PREROUTING -p udp --dport 50000:60000 -j DNAT --to-destination :16407'; \
+        doctor_hop_dnat_ok "$_rules" '30000:40000' '16407' && ! doctor_hop_dnat_ok "$_rules" '31000:41000' '16407' && echo 1 || echo 0 )"
+chk "doctor 证书指纹检查按协议门控" '3' \
+    "$( declare -f cmd_doctor | grep -c '_doc_hpkp' )"
+chk "公钥校验用 bash 正则逐行（避免 SIGPIPE 误判）" '1' \
+    "$( declare -f m_ssh | grep -c 'while IFS= read -r _pk_line' )"
+chk "自检断言同步 keep 恢复 helper" '1' \
+    "$( declare -f self_test | grep -c 'restore_state_keys_for_keep | grep -qF' )"
 
 echo
 echo "================================================"
